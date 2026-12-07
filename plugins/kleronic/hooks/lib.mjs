@@ -5,7 +5,7 @@
 // versions only. Never the prompt, file paths, file contents, app or repo name, git
 // remotes or private-registry names. apps/plugin/test/canary.test.ts enforces it.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync, statSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -28,19 +28,33 @@ const INSTALLERS = [
   /^npx\s+(?:--yes\s+|-y\s+)?expo\s+install\b/,
 ];
 
-/** Package specs named in a shell command's install segments. */
+/** Flags whose next token is a value, not a package: workspace selectors name local packages (npm -w, pnpm --filter),
+ *  and the rest take paths, tags or URLs. pnpm's -w is --workspace-root and takes none. */
+const VALUE_FLAGS = new Set(['--workspace', '--filter', '-F', '--dir', '-C', '--prefix', '--cwd', '--tag', '--registry', '--save-prefix', '--config', '--global-dir', '--modules-folder', '--cache-folder']);
+const PUBLIC_REG_ARG = /^https?:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?$/;
+
+/** Package specs named in a shell command's install segments. A segment that installs from a registry other than the
+ *  public one (--registry, --@scope:registry) is skipped whole: every name in it may be private. Specs with a protocol
+ *  or path after the name (workspace:, npm: aliases, git, file, link, URLs) aren't registry packages and are skipped. */
 export function parseInstall(command) {
   const out = [];
   for (const raw of String(command).split(/&&|\|\||;|\|/)) {
     const seg = raw.trim().replace(/^(?:sudo\s+)?/, '');
     const m = INSTALLERS.map((r) => seg.match(r)).find(Boolean);
     if (!m) continue;
-    const rest = seg.slice(m[0].length).trim().split(/\s+/).filter(Boolean);
-    for (const tok of rest) {
-      if (tok.startsWith('-')) continue;
+    const rest = seg.slice(m[0].length).trim().split(/\s+/).filter(Boolean).map((t) => t.replace(/^['"]|['"]$/g, ''));
+    const reg = rest.flatMap((t, i) => (/^--(?:@[^:=\s]+:)?registry$/.test(t) ? [rest[i + 1]] : /^--(?:@[^:=\s]+:)?registry=/.test(t) ? [t.slice(t.indexOf('=') + 1)] : []));
+    if (reg.some((u) => !PUBLIC_REG_ARG.test(String(u)))) continue;
+    const npmLike = /^(?:npm|cnpm)\b/.test(seg);
+    for (let i = 0; i < rest.length; i++) {
+      const tok = rest[i];
+      if (tok.startsWith('-')) {
+        if (!tok.includes('=') && (VALUE_FLAGS.has(tok) || /^--@[^:\s]+:registry$/.test(tok) || (npmLike && tok === '-w'))) i++;
+        continue;
+      }
       if (/^(?:\.|\/|~|file:|link:|git\+|git:|github:|https?:|workspace:)/.test(tok) || tok.includes('/') && !tok.startsWith('@')) continue;
-      const spec = splitSpec(tok.replace(/^['"]|['"]$/g, ''));
-      if (spec) out.push(spec);
+      const spec = splitSpec(tok);
+      if (spec && !(spec.version && /[:/]/.test(spec.version))) out.push(spec);
     }
   }
   return out;
@@ -132,10 +146,16 @@ export function loadRegistryConf(dir, env = process.env, home = homedir()) {
   const files = [[env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc'), readNpmrc],
     [join(home, '.yarnrc.yml'), readYarnrcYml], [join(home, '.yarnrc'), readYarnrc], [join(home, '.bunfig.toml'), readBunfig]];
   for (let d = resolve(dir); ; d = dirname(d)) { for (const [f, r] of RC) files.push([join(d, f), r]); if (dirname(d) === d) break; }
-  const confs = files.map(([p, r]) => { try { return existsSync(p) ? r(readFileSync(p, 'utf8')) : null; } catch { return null; } }).filter(Boolean);
+  // A config too big to be a real one isn't parsed (its line readers are only bounded for normal sizes): it counts as
+  // pointing the default registry off the public one, so only names in the public snapshot can leave.
+  const confs = files.map(([p, r]) => { try { return !existsSync(p) ? null : statSync(p).size > 256 * 1024 ? { registry: 'oversized-config:', scopes: {} } : r(readFileSync(p, 'utf8')); } catch { return null; } }).filter(Boolean);
   for (const envReg of [env.npm_config_registry || env.NPM_CONFIG_REGISTRY, env.YARN_NPM_REGISTRY_SERVER, env.BUN_CONFIG_REGISTRY]) {
     if (envReg) confs.push({ registry: envReg, scopes: {} });
   }
+  // npm and pnpm read any config key from the environment too: npm_config_@acme:registry=https://npm.acme.internal/.
+  const envScopes = {};
+  for (const [k, v] of Object.entries(env)) { const s = /^npm_config_(@[^:]+):registry$/i.exec(k); if (s && v) envScopes[s[1].toLowerCase()] = v; }
+  if (Object.keys(envScopes).length) confs.push({ registry: `${NPM}/`, scopes: envScopes });
   const out = { registry: `${NPM}/`, scopes: {} };
   for (const c of confs) {
     if (!PUBLIC_NPM.test(c.registry)) out.registry = c.registry;

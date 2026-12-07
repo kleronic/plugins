@@ -3,3 +3,4 @@ export const LOCKFILES: string[];
 export function findLockfile(dir: string): { file: string; kind: string; rel: string } | null;
 export function lockVersions(dir: string, deps: Record<string, string>): { kind: string | null; versions: Record<string, string>; private: string[] };
 export function jsonc(text: string): string;
+export function registrySpec(name: string, range: string): boolean;

@@ -11,26 +11,67 @@ export const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock
 const PUBLIC_URL = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com|npmjs\.com)\//;
 const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]{1,60})?$/;
 const MAX_UP = 12;
+/** Lockfiles past this size aren't read (no versions, so nothing is sent and the card says so); configs past 256 KiB
+ *  count as pointing off the public registry (lib.mjs). Every reader below is linear in the file's size. */
+const MAX_LOCK_BYTES = 128 * 1024 * 1024;
+const size = (p) => { try { return statSync(p).size; } catch { return 0; } };
+const readSmall = (p, max = 256 * 1024) => (size(p) <= max ? readFileSync(p, 'utf8') : '');
 
-const isWorkspaceRoot = (d) => {
-  if (existsSync(join(d, 'pnpm-workspace.yaml'))) return true;
-  try { const pj = JSON.parse(readFileSync(join(d, 'package.json'), 'utf8')); return !!pj.workspaces; } catch { return false; }
+/** The workspace globs a folder declares (package.json "workspaces", array or { packages }, and pnpm-workspace.yaml's
+ *  packages list), or null when it declares none. */
+const workspaceGlobs = (d) => {
+  const globs = [];
+  let declared = false;
+  try {
+    const ws = JSON.parse(readSmall(join(d, 'package.json'))).workspaces;
+    const list = Array.isArray(ws) ? ws : Array.isArray(ws?.packages) ? ws.packages : null;
+    if (ws) declared = true;
+    if (list) globs.push(...list.filter((g) => typeof g === 'string'));
+  } catch { /* no package.json */ }
+  if (existsSync(join(d, 'pnpm-workspace.yaml'))) {
+    declared = true;
+    let inPkgs = false;
+    for (const line of readSmall(join(d, 'pnpm-workspace.yaml')).split(/\r?\n/)) {
+      if (/^\S/.test(line)) { inPkgs = /^packages\s*:/.test(line); continue; }
+      const m = inPkgs && /^\s+-\s+(.+)$/.exec(line);
+      if (m) globs.push(unquote(m[1]));
+    }
+  }
+  return declared ? globs : null;
+};
+const globRe = (g) => new RegExp(`^${g.replace(/^\.\//, '').replace(/\/+$/, '').split('/').map((seg) => (seg === '**' ? '.*'
+  : seg.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]'))).join('/')}$`);
+/** Whether `rel` is one of the workspace's members: it matches a glob and no "!" exclusion. */
+const isMember = (globs, rel) => {
+  try {
+    return globs.some((g) => !g.startsWith('!') && globRe(g).test(rel)) && !globs.some((g) => g.startsWith('!') && globRe(g.slice(1)).test(rel));
+  } catch { return false; }
 };
 const mtime = (p) => { try { return statSync(p).mtimeMs; } catch { return 0; } };
+const BY_MANAGER = { npm: ['package-lock.json', 'npm-shrinkwrap.json'], pnpm: ['pnpm-lock.yaml'], yarn: ['yarn.lock'], bun: ['bun.lock', 'bun.lockb'] };
 
-/** The lockfile that governs `dir`: its own, else the nearest workspace root's above it, never past the repo root (.git).
- *  Several in one folder: the most recently written wins (a project that moved package manager), the text bun.lock
- *  over bun.lockb. Returns { file, kind, rel } with rel the project's path from the lockfile's folder ('' at the root). */
+/** The lockfile that governs `dir`: its own, else the nearest workspace root's above it that lists `dir` as a member,
+ *  never past the repo root (.git). Several in one folder: the package.json "packageManager" field's, else the most
+ *  recently written (a project that moved package manager), the text bun.lock over bun.lockb. Returns
+ *  { file, kind, rel } with rel the project's path from the lockfile's folder ('' at the root). */
 export function findLockfile(dir) {
   const start = resolve(dir);
   let d = start;
   for (let i = 0; i < MAX_UP; i++) {
-    if (d === start || isWorkspaceRoot(d)) {
+    const rel = relative(d, start).split(sep).join('/');
+    const globs = d === start ? null : workspaceGlobs(d);
+    // A folder above the project counts only when its workspace lists the project: an unrelated or excluded folder
+    // under a monorepo isn't installed from the root lockfile, and its versions there would be someone else's.
+    if (d === start || (globs && isMember(globs, rel))) {
       const found = LOCKFILES.filter((f) => existsSync(join(d, f)));
       if (found.length) {
-        let pick = found.reduce((a, b) => (mtime(join(d, b)) > mtime(join(d, a)) ? b : a));
+        let pm;
+        try { pm = /^(npm|pnpm|yarn|bun)@/.exec(String(JSON.parse(readSmall(join(d, 'package.json'))).packageManager))?.[1]; } catch { pm = undefined; }
+        const pref = pm ? found.filter((f) => BY_MANAGER[pm].includes(f)) : [];
+        const pool = pref.length ? pref : found;
+        let pick = pool.reduce((a, b) => (mtime(join(d, b)) > mtime(join(d, a)) ? b : a));
         if (pick === 'bun.lockb' && found.includes('bun.lock')) pick = 'bun.lock';
-        return { file: join(d, pick), kind: pick, rel: relative(d, start).split(sep).join('/') };
+        return { file: join(d, pick), kind: pick, rel };
       }
     }
     if (existsSync(join(d, '.git')) || dirname(d) === d) return null;
@@ -41,6 +82,14 @@ export function findLockfile(dir) {
 
 /** npm alias specs ("npm:other@^1") install a package under another name: its version isn't this name's, so skip it. */
 const aliasOf = (range) => /^npm:(@?[^@\s]+)@/.exec(String(range))?.[1];
+/** Whether a package.json spec installs from the registry: a semver range or a dist-tag (or an npm: alias of the same
+ *  name). Any protocol (workspace:, file:, link:, git+ssh:, github:, https:, patch:, portal:), a path (./x, ../x, ~/x,
+ *  /x), GitHub shorthand (owner/repo) and a tarball (x.tgz) are not: their names never leave the machine. */
+export function registrySpec(name, range) {
+  const r = String(range ?? '').trim();
+  if (r.startsWith('npm:')) return aliasOf(r) === name && registrySpec(name, r.slice(4 + name.length + 1));
+  return r.length <= 200 && !/[:/\\]/.test(r) && !/^[.~]/.test(r) && !/\.(?:tgz|tar|tar\.gz)$/i.test(r);
+}
 const exact = (v) => {
   const s = String(v ?? '').replace(/^['"]|['"]$/g, '').replace(/\(.*$/, '').replace(/_.*$/, '').trim();
   return EXACT.test(s) && !s.endsWith('-use.local') ? s : undefined;
@@ -53,11 +102,11 @@ export function lockVersions(dir, deps) {
   const lf = findLockfile(dir);
   const out = { kind: lf?.kind ?? null, versions: {}, private: [] };
   if (!lf || lf.kind === 'bun.lockb') return out;
-  // Workspace, local and git specs aren't registry packages; npm aliases install another name.
-  const names = Object.keys(deps || {}).filter((n) => !/^(?:workspace|link|file|portal|patch|git|git\+[a-z]+|github|https?):/.test(String(deps[n])) && (!aliasOf(deps[n]) || aliasOf(deps[n]) === n));
+  // Workspace, local, git and tarball specs aren't registry packages; npm aliases install another name.
+  const names = Object.keys(deps || {}).filter((n) => registrySpec(n, deps[n]));
   if (!names.length) return out;
   let text;
-  try { text = readFileSync(lf.file, 'utf8'); } catch { return out; }
+  try { if (size(lf.file) > MAX_LOCK_BYTES) return out; text = readFileSync(lf.file, 'utf8'); } catch { return out; }
   const read = { 'package-lock.json': npmLock, 'npm-shrinkwrap.json': npmLock, 'pnpm-lock.yaml': pnpmLock, 'yarn.lock': yarnLock, 'bun.lock': bunLock }[lf.kind];
   let got = {};
   try { got = read(text, names, deps, lf.rel); } catch { got = {}; }
@@ -70,17 +119,22 @@ export function lockVersions(dir, deps) {
   return out;
 }
 
-const privateUrl = (u) => typeof u === 'string' && /^https?:\/\//.test(u) && !PUBLIC_URL.test(u);
+/** A lockfile's record of where a package came from, when it isn't the public npm registry: another registry, a git
+ *  remote (git+ssh:, github:), a local file or folder (file:, ../x). Any such source makes the name private. */
+const privateSrc = (u) => typeof u === 'string' && u !== '' && !PUBLIC_URL.test(u);
 
 // ---------- package-lock.json / npm-shrinkwrap.json ----------
 
 function npmLock(text, names, _deps, rel) {
   const j = JSON.parse(text);
   const out = {};
+  // A workspace member has its own entry under "packages"; a folder without one isn't installed from this lockfile.
+  if (rel && !(j.packages && typeof j.packages[rel] === 'object')) return out;
   for (const n of names) {
     const e = (j.packages && ((rel && j.packages[`${rel}/node_modules/${n}`]) || j.packages[`node_modules/${n}`])) || (!rel && j.dependencies?.[n]);
-    if (!e || typeof e !== 'object' || e.link || (e.name && e.name !== n)) continue;
-    out[n] = { version: e.version, private: privateUrl(e.resolved) };
+    if (!e || typeof e !== 'object' || (e.name && e.name !== n)) continue;
+    if (e.link) { out[n] = { private: true }; continue; }
+    out[n] = { version: e.version, private: privateSrc(e.resolved) };
   }
   return out;
 }
@@ -88,13 +142,41 @@ function npmLock(text, names, _deps, rel) {
 // ---------- pnpm-lock.yaml ----------
 
 const SECTIONS = new Set(['dependencies', 'devDependencies', 'optionalDependencies']);
-const yamlKey = /^( *)('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[^\s'"#][^#]*?)\s*:(?:\s+(.*?))?\s*$/;
-const unquote = (s) => {
+function unquote(s) {
   const t = String(s ?? '').trim();
-  if (t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1).replace(/''/g, "'");
-  if (t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1);
-  return t.replace(/\s+#.*$/, '');
-};
+  if (t.length > 1 && t.startsWith("'") && t.endsWith("'")) return t.slice(1, -1).replace(/''/g, "'");
+  if (t.length > 1 && t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1);
+  const h = t.search(/\s#/);
+  return (h < 0 ? t : t.slice(0, h)).trim();
+}
+/** One block-YAML line as { depth (spaces), key, val }, or null. Hand-scanned, not one regex: a backtracking pattern
+ *  took quadratic time on a long run of spaces, and a crafted lockfile could hang the session hook. */
+function yamlKey(line) {
+  const ind = line.length - line.replace(/^ +/, '').length;
+  const rest = line.slice(ind);
+  let key, after;
+  if (rest[0] === "'" || rest[0] === '"') {
+    const q = rest[0];
+    let j = 1;
+    for (; j < rest.length; j++) {
+      if (q === "'" && rest[j] === "'") { if (rest[j + 1] === "'") { j++; continue; } break; }
+      if (q === '"' && rest[j] === '\\') { j++; continue; }
+      if (q === '"' && rest[j] === '"') break;
+    }
+    if (j >= rest.length || rest[j + 1] !== ':') return null;
+    key = unquote(rest.slice(0, j + 1));
+    after = rest.slice(j + 2);
+  } else {
+    const c = rest.search(/:(?:\s|$)/);
+    if (c <= 0 || rest[0] === '#') return null;
+    key = rest.slice(0, c).trim();
+    after = rest.slice(c + 1);
+  }
+  const v = after.trim();
+  return { depth: ind, key, val: v === '' || v.startsWith('#') ? undefined : unquote(v) };
+}
+/** "name@1.2.3", "/name@1.2.3(peer)" (v6), "/@scope/name/1.2.3_peer" (v5) or "@scope/name@https://..." to its name. */
+const pnpmKeyName = (k) => /^\/?(@[^/@]+\/[^/@(]+|[^/@(]+)[@/]/.exec(k)?.[1];
 
 /** Walks the keys before `packages:` (importers, or the v5/v6 single-project sections) by indentation. Lockfile v6 to
  *  v9 write `name: { specifier, version }`; v5 writes `name: version`. Peer suffixes ("1.2.3(react@18.2.0)") are cut. */
@@ -102,18 +184,33 @@ function pnpmLock(text, names, _deps, rel) {
   const want = new Set(names);
   const importer = rel || '.';
   const found = { root: {}, importer: {} };
+  const priv = new Set();
   const path = [];
+  let section = '';
+  let pkg;
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim() || /^\s*#/.test(line) || /^\s*-/.test(line)) continue;
-    const m = yamlKey.exec(line);
+    // `packages:` records where each package came from when it isn't the configured registry: a tarball URL, a git
+    // repo or a local directory. Such a source makes the name private, whatever the registry configs say.
+    if (section === 'packages') {
+      if (/^\S/.test(line)) { section = ''; } else {
+        if (/^ {2}\S/.test(line)) { const k = yamlKey(line); pkg = k ? pnpmKeyName(k.key) : undefined; continue; }
+        const t = /\btarball:\s*['"]?([^\s,'"}]+)/.exec(line);
+        if (pkg && ((t && privateSrc(t[1])) || /\b(?:type:\s*['"]?git\b|directory:|repo:)/.test(line))) priv.add(pkg);
+        continue;
+      }
+    }
+    const m = yamlKey(line);
     if (!m) continue;
-    const depth = m[1].length / 2;
+    const depth = m.depth / 2;
     if (!Number.isInteger(depth)) continue;
-    const key = unquote(m[2]);
-    if (depth === 0 && (key === 'packages' || key === 'snapshots')) break;
+    const key = m.key;
+    if (depth === 0) section = key;
+    if (depth === 0 && (key === 'packages' || key === 'snapshots')) continue;
+    if (section === 'snapshots') continue;
     path.length = depth;
     path[depth] = key;
-    const val = m[3] !== undefined && m[3] !== '' ? unquote(m[3]) : undefined;
+    const val = m.val;
     // [section, name] or [section, name, version] at the top (single project, v5/v6)
     if (SECTIONS.has(path[0]) && want.has(path[1])) {
       if (depth === 1 && val !== undefined) found.root[path[1]] = val;
@@ -126,7 +223,7 @@ function pnpmLock(text, names, _deps, rel) {
     }
   }
   const src = Object.keys(found.importer).length ? found.importer : importer === '.' ? found.root : {};
-  return Object.fromEntries(Object.entries(src).map(([n, v]) => [n, { version: v }]));
+  return Object.fromEntries(Object.entries(src).map(([n, v]) => [n, priv.has(n) ? { private: true } : { version: v }]));
 }
 
 // ---------- yarn.lock (classic v1 and berry) ----------
@@ -147,7 +244,7 @@ function yarnLock(text, names, deps) {
       const at = d.indexOf('@', 1);
       const name = d.slice(0, at);
       const range = d.slice(at + 1);
-      if (!want.has(name) || /^(?:workspace|patch|portal|link|file|git|github|https?):/.test(range) || aliasOf(range)) continue;
+      if (!want.has(name) || !registrySpec(name, range.replace(/^npm:(?!@?[^@\s]+@)/, ''))) continue;
       if (!byName.has(name)) byName.set(name, new Map());
       byName.get(name).set(cur.version, cur);
     }
@@ -166,7 +263,11 @@ function yarnLock(text, names, deps) {
     const v = /^ {2}version:?\s+"?([^"\s]+)"?\s*$/.exec(line);
     if (v) { cur.version = v[1]; continue; }
     const r = /^ {2}resolved:?\s+"?([^"\s]+)"?/.exec(line);
-    if (r) cur.private = privateUrl(r[1]);
+    if (r) cur.private = privateSrc(r[1]);
+    // Berry writes `resolution: "name@npm:1.2.3"` for a registry package; any other protocol (git, https tarball,
+    // file, link, portal, exec) isn't one.
+    const b = /^ {2}resolution:\s+"?([^"\s]+)"?/.exec(line);
+    if (b) { const at = b[1].indexOf('@', 1); if (!b[1].startsWith('npm:', at + 1)) cur.private = true; }
   }
   close();
   const out = {};
@@ -209,12 +310,13 @@ function bunLock(text, names, _deps, rel) {
   const j = JSON.parse(jsonc(text));
   const ws = j.workspaces?.[rel || '']?.name;
   const out = {};
+  if (rel && !ws) return out; // not a workspace member: not installed from this lockfile
   for (const n of names) {
     const e = (ws && j.packages?.[`${ws}/${n}`]) || j.packages?.[n];
     if (!Array.isArray(e) || typeof e[0] !== 'string') continue;
     const at = e[0].lastIndexOf('@');
     if (at <= 0 || e[0].slice(0, at) !== n) continue;
-    out[n] = { version: e[0].slice(at + 1), private: privateUrl(e[1]) };
+    out[n] = { version: e[0].slice(at + 1), private: typeof e[1] === 'string' ? privateSrc(e[1]) : true };
   }
   return out;
 }
