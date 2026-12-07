@@ -8,7 +8,8 @@ import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join, resolve, dirname, relative, sep } from 'node:path';
 
 export const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
-const PUBLIC_URL = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com|npmjs\.com)\//;
+// The public registry and the public mirrors that only copy it (lib.mjs PUBLIC_NPM, review M5).
+const PUBLIC_URL = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com|npmjs\.com|npmmirror\.com|npm\.taobao\.org)\//;
 const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]{1,60})?$/;
 const MAX_UP = 12;
 /** Lockfiles past this size aren't read (no versions, so nothing is sent and the card says so); configs past 256 KiB
@@ -97,7 +98,8 @@ const exact = (v) => {
 
 /** Installed versions for the dependencies in `deps` ({ name: range } from the project's package.json).
  *  Returns { kind, versions: { name: version }, private: [names the lockfile resolved from a non-public registry] },
- *  kind null when there is no lockfile; 'bun.lockb' with no versions when only the binary lockfile exists. */
+ *  kind null when there is no lockfile; 'bun.lockb' with no versions when only the binary lockfile exists; and
+ *  tooBig: true, with no versions, when the lockfile is past MAX_LOCK_BYTES and wasn't read (review L4). */
 export function lockVersions(dir, deps) {
   const lf = findLockfile(dir);
   const out = { kind: lf?.kind ?? null, versions: {}, private: [] };
@@ -106,7 +108,7 @@ export function lockVersions(dir, deps) {
   const names = Object.keys(deps || {}).filter((n) => registrySpec(n, deps[n]));
   if (!names.length) return out;
   let text;
-  try { if (size(lf.file) > MAX_LOCK_BYTES) return out; text = readFileSync(lf.file, 'utf8'); } catch { return out; }
+  try { if (size(lf.file) > MAX_LOCK_BYTES) return { ...out, tooBig: true }; text = readFileSync(lf.file, 'utf8'); } catch { return out; }
   const read = { 'package-lock.json': npmLock, 'npm-shrinkwrap.json': npmLock, 'pnpm-lock.yaml': pnpmLock, 'yarn.lock': yarnLock, 'bun.lock': bunLock }[lf.kind];
   let got = {};
   try { got = read(text, names, deps, lf.rel); } catch { got = {}; }
@@ -305,7 +307,9 @@ export function jsonc(text) {
 }
 
 /** `packages` maps a key to ["name@version", registry, info, integrity]; a workspace's own copy of a package sits under
- *  "<workspace name>/<name>" and wins over the hoisted "<name>". A non-empty registry that isn't npm's is private. */
+ *  "<workspace name>/<name>" and wins over the hoisted "<name>". A non-empty registry that isn't npm's is private, and
+ *  so is any entry whose version is a protocol or path (`name@git+ssh://...`, `name@github:...`, `name@file:...`,
+ *  `name@workspace:...`) rather than a plain version (review L5). */
 function bunLock(text, names, _deps, rel) {
   const j = JSON.parse(jsonc(text));
   const ws = j.workspaces?.[rel || '']?.name;
@@ -314,6 +318,7 @@ function bunLock(text, names, _deps, rel) {
   for (const n of names) {
     const e = (ws && j.packages?.[`${ws}/${n}`]) || j.packages?.[n];
     if (!Array.isArray(e) || typeof e[0] !== 'string') continue;
+    if (e[0].startsWith(`${n}@`) && /[:/\\]/.test(e[0].slice(n.length + 1))) { out[n] = { private: true }; continue; }
     const at = e[0].lastIndexOf('@');
     if (at <= 0 || e[0].slice(0, at) !== n) continue;
     out[n] = { version: e[0].slice(at + 1), private: typeof e[1] === 'string' ? privateSrc(e[1]) : true };

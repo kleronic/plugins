@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Kleronic advisor: install guard, session card and decision-time hints from what worked in shipped apps. Read-only; never writes to your accounts.",
   "author": { "name": "Kleronic" },
   "homepage": "https://kleronic.com",

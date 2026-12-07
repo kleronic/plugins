@@ -15,7 +15,10 @@ export { findLockfile, lockVersions, jsonc, LOCKFILES } from './lockfiles.mjs';
 
 export const NPM = 'https://registry.npmjs.org';
 export const OSV = 'https://api.osv.dev/v1';
-const PUBLIC_NPM = /^https?:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?$/;
+/** The public npm registry and the public mirrors that only copy it (npmmirror, formerly taobao): a name resolved
+ *  from one of them is on public npm too, so its project still gets advisories (review M5). A corporate proxy or
+ *  Artifactory remote can also hold private packages, so it never counts as public. */
+const PUBLIC_NPM = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com|npmmirror\.com|npm\.taobao\.org)\/?$/;
 
 // ---------- install command parsing ----------
 
@@ -31,7 +34,25 @@ const INSTALLERS = [
 /** Flags whose next token is a value, not a package: workspace selectors name local packages (npm -w, pnpm --filter),
  *  and the rest take paths, tags or URLs. pnpm's -w is --workspace-root and takes none. */
 const VALUE_FLAGS = new Set(['--workspace', '--filter', '-F', '--dir', '-C', '--prefix', '--cwd', '--tag', '--registry', '--save-prefix', '--config', '--global-dir', '--modules-folder', '--cache-folder']);
-const PUBLIC_REG_ARG = /^https?:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?$/;
+const PUBLIC_REG_ARG = PUBLIC_NPM;
+const MANAGERS = new Set(['npm', 'cnpm', 'pnpm', 'yarn', 'bun']);
+
+/** Moves flags written before the verb (`pnpm --filter web add x`, `npm --prefix app i x`, `pnpm -C app add x`) and
+ *  yarn's `workspace <name>` out of the way, so the verb sits right after the manager and those flags are read as
+ *  flags after it (review M2). */
+function verbFirst(seg) {
+  const t = seg.split(/\s+/);
+  if (!MANAGERS.has(t[0])) return seg;
+  const lead = [];
+  let i = 1;
+  for (; i < t.length; i++) {
+    if (t[0] === 'yarn' && t[i] === 'workspace' && t[i + 1]) { i++; continue; }
+    if (!t[i].startsWith('-')) break;
+    lead.push(t[i]);
+    if (!t[i].includes('=') && (VALUE_FLAGS.has(t[i]) || /^--@[^:\s]+:registry$/.test(t[i]) || (/^c?npm$/.test(t[0]) && t[i] === '-w')) && t[i + 1] !== undefined) lead.push(t[++i]);
+  }
+  return lead.length || i > 1 ? [t[0], ...t.slice(i), ...lead].join(' ') : seg;
+}
 
 /** Package specs named in a shell command's install segments. A segment that installs from a registry other than the
  *  public one (--registry, --@scope:registry) is skipped whole: every name in it may be private. Specs with a protocol
@@ -39,7 +60,7 @@ const PUBLIC_REG_ARG = /^https?:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?$/;
 export function parseInstall(command) {
   const out = [];
   for (const raw of String(command).split(/&&|\|\||;|\|/)) {
-    const seg = raw.trim().replace(/^(?:sudo\s+)?/, '');
+    const seg = verbFirst(raw.trim().replace(/^(?:sudo\s+)?/, ''));
     const m = INSTALLERS.map((r) => seg.match(r)).find(Boolean);
     if (!m) continue;
     const rest = seg.slice(m[0].length).trim().split(/\s+/).filter(Boolean).map((t) => t.replace(/^['"]|['"]$/g, ''));
@@ -70,6 +91,15 @@ export function splitSpec(tok) {
 
 // ---------- private registries ----------
 
+/** Credentials for the public registry itself mean the person can install private packages hosted on npm (paid private
+ *  scopes): a scoped name npm doesn't show anonymously may be theirs, not a typo. Recorded as `npmAuth` (any token for
+ *  registry.npmjs.org) and `authScopes` (a scope with its own token), set only when present. Never the token itself. */
+const NPM_HOST = /^\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?:/;
+const markAuth = (conf, scope) => {
+  if (scope) conf.authScopes = [...new Set([...(conf.authScopes || []), scope])];
+  else conf.npmAuth = true;
+};
+
 /** Registry config from .npmrc text: default registry and per-scope registries. */
 export function readNpmrc(text) {
   const conf = { registry: `${NPM}/`, scopes: {} };
@@ -80,6 +110,8 @@ export function readNpmrc(text) {
     if (s) { conf.scopes[s[1]] = s[2]; continue; }
     const d = l.match(/^registry\s*=\s*(\S+)/);
     if (d) conf.registry = d[1];
+    const a = /^(\/\/[^\s=]+:)?(?:_authToken|_auth|_password)\s*=\s*\S/.exec(l);
+    if (a && (!a[1] || NPM_HOST.test(a[1]))) markAuth(conf);
   }
   return conf;
 }
@@ -87,19 +119,67 @@ export function readNpmrc(text) {
 const unq = (v) => String(v ?? '').trim().replace(/\s+#.*$/, '').replace(/^(['"])(.*)\1$/, '$2');
 const atScope = (k) => (unq(k).startsWith('@') ? unq(k) : `@${unq(k)}`);
 
-/** Yarn berry's .yarnrc.yml: top-level npmRegistryServer, and npmScopes.<scope>.npmRegistryServer. */
+/** A one-line YAML or TOML flow map (`{ a: "x", b: { c: 1 } }`, `{ url = "x", token = "y" }`) as an object, or null
+ *  when it isn't one. Linear: one pass with a stack. */
+export function flowMap(text) {
+  const t = String(text ?? '').trim();
+  if (!t.startsWith('{')) return null;
+  const root = {};
+  const stack = [root];
+  let key = null, tok = '', i = 0;
+  const put = () => { const v = unq(tok); if (key !== null && v !== '') stack[stack.length - 1][key] = v; key = null; tok = ''; };
+  for (i = 1; i < t.length; i++) {
+    const c = t[i];
+    if (c === '"' || c === "'") { const j = t.indexOf(c, i + 1); if (j < 0) return null; tok += t.slice(i, j + 1); i = j; continue; }
+    if ((c === ':' || c === '=') && key === null) { key = unq(tok); tok = ''; continue; }
+    if (c === '{') { if (key === null) return null; const o = {}; stack[stack.length - 1][key] = o; stack.push(o); key = null; tok = ''; continue; }
+    if (c === ',' || c === '}') {
+      put();
+      if (c === '}') { stack.pop(); if (!stack.length) return t.slice(i + 1).trim().replace(/^#.*/, '') === '' ? root : null; }
+      continue;
+    }
+    tok += c;
+  }
+  return null;
+}
+
+/** Yarn berry's .yarnrc.yml: top-level npmRegistryServer, npmScopes.<scope>.npmRegistryServer (block or flow style),
+ *  and the auth keys (npmAuthToken, npmAuthIdent) at the top, per scope and under npmRegistries. A flow map that isn't
+ *  on one line counts as pointing off the public registry: its scopes can't be read, so none may leave. */
 export function readYarnrcYml(text) {
   const conf = { registry: `${NPM}/`, scopes: {} };
-  let inScopes = false, scope = null;
+  const AUTH = /^npmAuth(?:Token|Ident)$/;
+  const scopeEntry = (name, m) => {
+    const sc = atScope(name);
+    if (typeof m?.npmRegistryServer === 'string') conf.scopes[sc] = m.npmRegistryServer;
+    if (m && Object.keys(m).some((k) => AUTH.test(k))) markAuth(conf, sc);
+  };
+  let top = null, scope = null, reg = null;
   for (const line of String(text || '').split(/\r?\n/)) {
     if (!line.trim() || line.trim().startsWith('#')) continue;
     const m = /^( *)("[^"]*"|'[^']*'|[^\s:#][^:#]*?)\s*:\s*(.*)$/.exec(line);
     if (!m) continue;
     const depth = m[1].length;
-    if (depth === 0) { inScopes = unq(m[2]) === 'npmScopes'; scope = null; if (unq(m[2]) === 'npmRegistryServer' && m[3]) conf.registry = unq(m[3]); continue; }
-    if (!inScopes) continue;
-    if (!m[3]) { scope = atScope(m[2]); continue; }
-    if (scope && unq(m[2]) === 'npmRegistryServer') conf.scopes[scope] = unq(m[3]);
+    const k = unq(m[2]);
+    const flow = m[3].trim().startsWith('{') ? flowMap(m[3]) : undefined;
+    if (flow === null && (depth > 0 ? ['npmScopes', 'npmRegistries'].includes(top) : ['npmScopes', 'npmRegistries'].includes(k))) { conf.registry = 'unparsed-config:'; continue; }
+    if (depth === 0) {
+      top = k; scope = null; reg = null;
+      if (k === 'npmRegistryServer' && m[3]) conf.registry = unq(m[3]);
+      if (AUTH.test(k) && m[3]) markAuth(conf);
+      if (flow && k === 'npmScopes') for (const [n, v] of Object.entries(flow)) scopeEntry(n, v);
+      if (flow && k === 'npmRegistries') for (const [h, v] of Object.entries(flow)) if (/registry\.(?:npmjs\.org|yarnpkg\.com)/.test(h) && v && Object.keys(v).some((x) => AUTH.test(x))) markAuth(conf);
+      continue;
+    }
+    if (top === 'npmScopes') {
+      if (flow) { scopeEntry(k, flow); scope = null; continue; }
+      if (!m[3]) { scope = atScope(k); continue; }
+      if (scope) scopeEntry(scope, { [k]: unq(m[3]) });
+    } else if (top === 'npmRegistries') {
+      if (flow) { if (/registry\.(?:npmjs\.org|yarnpkg\.com)/.test(k) && Object.keys(flow).some((x) => AUTH.test(x))) markAuth(conf); continue; }
+      if (!m[3]) { reg = k; continue; }
+      if (reg && /registry\.(?:npmjs\.org|yarnpkg\.com)/.test(reg) && AUTH.test(k)) markAuth(conf);
+    }
   }
   return conf;
 }
@@ -114,25 +194,37 @@ export function readYarnrc(text) {
     if (k === 'registry') conf.registry = v;
     const s = /^(@[^:\s]+):registry$/.exec(k);
     if (s) conf.scopes[s[1]] = v;
+    if (/^(\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?:)?_auth(?:Token)?$/.test(k)) markAuth(conf);
   }
   return conf;
 }
 
-/** bun's bunfig.toml: [install] registry, and [install.scopes] entries, each a URL string or an inline table's url. */
+/** bun's bunfig.toml: install.registry and install.scopes.<scope>, as tables or dotted keys (`install.scopes.acme =
+ *  "..."`, review L1), each a URL string or an inline table with url and optionally token or username. */
 export function readBunfig(text) {
   const conf = { registry: `${NPM}/`, scopes: {} };
   let table = '';
+  const parts = (k) => (k.match(/"[^"]*"|'[^']*'|[^.\s]+/g) || []).map(unq);
   for (const line of String(text || '').split(/\r?\n/)) {
     const l = line.trim();
     if (!l || l.startsWith('#')) continue;
     const t = /^\[\s*([^\]]+?)\s*\]$/.exec(l);
-    if (t) { table = t[1].replace(/\s+/g, ''); continue; }
-    const m = /^("[^"]+"|'[^']+'|[\w@.-]+)\s*=\s*(.+)$/.exec(l);
+    if (t) { table = parts(t[1]).join('.'); continue; }
+    const m = /^((?:"[^"]+"|'[^']+'|[\w@-]+)(?:\s*\.\s*(?:"[^"]+"|'[^']+'|[\w@-]+))*)\s*=\s*(.+)$/.exec(l);
     if (!m) continue;
-    const url = /^\{/.test(m[2]) ? /\burl\s*=\s*("[^"]*"|'[^']*')/.exec(m[2])?.[1] : m[2];
-    if (!url) continue;
-    if (table === 'install' && unq(m[1]) === 'registry') conf.registry = unq(url);
-    if (table === 'install.scopes') conf.scopes[atScope(m[1])] = unq(url);
+    const path = [...(table ? table.split('.') : []), ...parts(m[1])];
+    const inline = /^\{/.test(m[2]) ? flowMap(m[2]) : undefined;
+    const url = inline ? inline.url : inline === null ? 'unparsed-config:' : unq(m[2]);
+    // A token only matters here when it is for the public registry (a private registry's names never leave anyway).
+    const authed = !!(inline && (inline.token || inline.username || inline.password)) && (!url || PUBLIC_NPM.test(url));
+    if (path.length === 2 && path[0] === 'install' && path[1] === 'registry') {
+      if (url) conf.registry = url;
+      if (authed) markAuth(conf);
+    }
+    if (path.length === 3 && path[0] === 'install' && path[1] === 'scopes') {
+      if (url) conf.scopes[atScope(path[2])] = url;
+      if (authed) markAuth(conf, atScope(path[2]));
+    }
   }
   return conf;
 }
@@ -142,8 +234,17 @@ export function readBunfig(text) {
  *  bunfig.toml from the working directory up to the root; and the registry env vars. Merged so that private wins: a
  *  scope or default registry any of them maps off the public registry counts as private, whatever the others say. */
 const RC = [['.npmrc', readNpmrc], ['.yarnrc.yml', readYarnrcYml], ['.yarnrc', readYarnrc], ['bunfig.toml', readBunfig]];
+/** npm's global config: npm_config_globalconfig, else $PREFIX/etc/npmrc, with the prefix from npm_config_prefix or the
+ *  folder node runs from (review L2). */
+export function globalNpmrc(env = process.env, execPath = process.execPath, platform = process.platform) {
+  const g = env.npm_config_globalconfig || env.NPM_CONFIG_GLOBALCONFIG;
+  if (g) return g;
+  const prefix = env.npm_config_prefix || env.NPM_CONFIG_PREFIX || (platform === 'win32' ? dirname(execPath) : dirname(dirname(execPath)));
+  return join(prefix, 'etc', 'npmrc');
+}
+
 export function loadRegistryConf(dir, env = process.env, home = homedir()) {
-  const files = [[env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc'), readNpmrc],
+  const files = [[globalNpmrc(env), readNpmrc], [env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc'), readNpmrc],
     [join(home, '.yarnrc.yml'), readYarnrcYml], [join(home, '.yarnrc'), readYarnrc], [join(home, '.bunfig.toml'), readBunfig]];
   for (let d = resolve(dir); ; d = dirname(d)) { for (const [f, r] of RC) files.push([join(d, f), r]); if (dirname(d) === d) break; }
   // A config too big to be a real one isn't parsed (its line readers are only bounded for normal sizes): it counts as
@@ -156,10 +257,14 @@ export function loadRegistryConf(dir, env = process.env, home = homedir()) {
   const envScopes = {};
   for (const [k, v] of Object.entries(env)) { const s = /^npm_config_(@[^:]+):registry$/i.exec(k); if (s && v) envScopes[s[1].toLowerCase()] = v; }
   if (Object.keys(envScopes).length) confs.push({ registry: `${NPM}/`, scopes: envScopes });
+  // Tokens from the environment: npm_config__authToken, npm_config_//registry.npmjs.org/:_authToken, YARN_NPM_AUTH_TOKEN.
+  if (Object.entries(env).some(([k, v]) => v && (/^npm_config_(?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?:)?_auth(?:token)?$/i.test(k) || /^YARN_NPM_AUTH_(?:TOKEN|IDENT)$/.test(k)))) confs.push({ registry: `${NPM}/`, scopes: {}, npmAuth: true });
   const out = { registry: `${NPM}/`, scopes: {} };
   for (const c of confs) {
     if (!PUBLIC_NPM.test(c.registry)) out.registry = c.registry;
     for (const [k, v] of Object.entries(c.scopes)) if (!out.scopes[k] || !PUBLIC_NPM.test(v)) out.scopes[k] = v;
+    if (c.npmAuth) out.npmAuth = true;
+    for (const sc of c.authScopes || []) markAuth(out, sc);
   }
   return out;
 }
@@ -195,6 +300,71 @@ export async function getJson(fetchImpl, url, init, ms) {
 }
 
 const enc = (name) => name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
+
+// ---------- public on npm? (review M1: private packages hosted on registry.npmjs.org) ----------
+
+/** A paid private scope lives on registry.npmjs.org itself, so no config or lockfile marks it private. Before a name goes
+ *  to OSV, or is judged a typo, npm is asked anonymously whether it shows the name to anyone. npm already holds every
+ *  such name, so asking it reveals nothing new. 200 is public; 401, 403, 404 and 410 are not (private, or no such
+ *  package); anything else, or no answer in time, is unknown, and an unknown name is never sent on (fail closed). */
+export async function npmStatus(f, name, ms, budget) {
+  const ctl = new AbortController();
+  const stop = () => ctl.abort();
+  const t = setTimeout(stop, ms);
+  budget?.addEventListener('abort', stop);
+  try {
+    if (budget?.aborted) return 'unknown';
+    // No credentials, ever: an anonymous request is the point. Only the status is read; the body is cancelled.
+    const r = await f(`${NPM}/${enc(name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, signal: ctl.signal });
+    await r.body?.cancel?.().catch(() => {});
+    return r.status === 200 ? 'public' : [401, 403, 404, 410].includes(r.status) ? 'private' : 'unknown';
+  } catch { return 'unknown'; } finally { clearTimeout(t); budget?.removeEventListener('abort', stop); }
+}
+
+/** Whether each name is public on npm: { name: 'public' | 'private' | 'unknown' }. Asks at most 8 at a time, each within
+ *  `ms`, all within `budgetMs`; a name not answered by then is unknown. Cached answers are reused and new ones cached. */
+export async function npmVisibility(names, { fetch: f = fetch, ms = 2500, budgetMs = 4000, cache } = {}) {
+  const out = {};
+  const todo = [];
+  for (const n of new Set(names)) { const c = cache?.get(n); if (c) out[n] = c; else todo.push(n); }
+  if (!todo.length) return out;
+  const budget = new AbortController();
+  const t = setTimeout(() => budget.abort(), budgetMs);
+  try {
+    await pool(todo, 8, async (n) => { out[n] = await npmStatus(f, n, ms, budget.signal); cache?.set(n, out[n]); });
+  } finally { clearTimeout(t); cache?.save(); }
+  return out;
+}
+
+/** This session's answers, so the guard doesn't ask npm again about a name the card already asked about. One file in the
+ *  Kleronic folder (mode 0600), reset when the session changes and after a day; it holds salted SHA-256 prefixes of the
+ *  names with one letter each, never a name. Without a session id it lives in memory only. */
+const VIS_FILE = 'npm-visibility.json';
+const VIS_MAX = 5000;
+export function visibilityCache(sessionId, stateDir, now = Date.now()) {
+  const path = join(stateDirOf(stateDir), VIS_FILE);
+  const sid = sessionId ? createHash('sha256').update(`kleronic-session:${sessionId}`).digest('hex').slice(0, 16) : null;
+  const key = (n) => createHash('sha256').update(`kleronic-npm:${n}`).digest('hex').slice(0, 24);
+  let v = {}, at = now, dirty = false;
+  if (sid) {
+    try {
+      const j = JSON.parse(readFileSync(path, 'utf8'));
+      if (j.session === sid && Number.isFinite(j.at) && now - j.at < 864e5 && j.v && typeof j.v === 'object') { v = j.v; at = j.at; }
+    } catch { /* no cache yet */ }
+  }
+  return {
+    get: (n) => ({ p: 'public', x: 'private' })[v[key(n)]],
+    set: (n, st) => {
+      if (st !== 'public' && st !== 'private') return;
+      if (Object.keys(v).length >= VIS_MAX) return;
+      v[key(n)] = st === 'public' ? 'p' : 'x'; dirty = true;
+    },
+    save: () => {
+      if (!sid || !dirty) return;
+      try { mkdirSync(stateDirOf(stateDir), { recursive: true }); writeFileSync(path, JSON.stringify({ session: sid, at, v }), { mode: 0o600 }); dirty = false; } catch { /* fail open: a cache */ }
+    },
+  };
+}
 
 /** High or critical advisories with a fixed version, and malware, from OSV vulns. */
 export function classify(vulns, version) {
@@ -235,10 +405,19 @@ export function editDistance(a, b) {
   return d[a.length][b.length];
 }
 
-/** Check one public package. Returns null when clean, or a block. */
-export async function checkPackage(spec, { fetch: f = fetch, ms = 2500 } = {}) {
-  const meta = await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, ms);
+/** Check one public package. Returns null when clean, or a block. A name npm doesn't show anonymously is handed to
+ *  `notPublic(name)` first: 'skip' (a private package of the person's own) returns null and nothing more is asked;
+ *  'ask' returns { kind: 'private' }; anything else is treated as a typo, which may search npm for the nearest name. */
+export async function checkPackage(spec, { fetch: f = fetch, ms = 2500, cache, notPublic } = {}) {
+  const cached = cache?.get(spec.name);
+  if (cached === 'private') return null;
+  const meta = cached === 'public' && spec.version && /^\d/.test(spec.version) ? { status: 200 }
+    : await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, ms);
   if (meta.status === 404) {
+    const np = notPublic?.(spec.name);
+    // Never searched and never called a typo: a private scope's names stay between the person and npm.
+    if (np === 'skip') { cache?.set(spec.name, 'private'); cache?.save(); return null; }
+    if (np === 'ask') return { kind: 'private', name: spec.name };
     let suggestion;
     const s = await getJson(f, `${NPM}/-/v1/search?text=${encodeURIComponent(spec.name)}&size=10`, {}, ms).catch(() => null);
     const cands = (s?.body?.objects || []).map((o) => o.package?.name).filter(Boolean);
@@ -250,6 +429,7 @@ export async function checkPackage(spec, { fetch: f = fetch, ms = 2500 } = {}) {
     if (best && best[1] <= 3) suggestion = best[0];
     return { kind: 'missing', name: spec.name, suggestion };
   }
+  if (cached !== 'public') { cache?.set(spec.name, 'public'); cache?.save(); }
   const version = spec.version && /^\d/.test(spec.version) ? spec.version : meta.body?.['dist-tags']?.latest;
   const osv = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: spec.name, ecosystem: 'npm' }, ...(version ? { version } : {}) }) }, ms);
   // OSV answers {} when a version has no advisories; anything else without a vulns list is unknown, never clear.
@@ -270,16 +450,36 @@ export async function guard(input, opts = {}) {
   const command = String(input.tool_input?.command || '');
   const specs = parseInstall(command);
   if (!specs.length) return null;
-  const conf = opts.conf || loadRegistryConf(input.cwd || process.cwd());
-  const pub = withoutLockPrivate(publicOnly(specs, conf, opts.publicSnapshot), input.cwd || process.cwd());
+  const cwd = input.cwd || process.cwd();
+  const conf = opts.conf || loadRegistryConf(cwd);
+  const pub = withoutLockPrivate(publicOnly(specs, conf, opts.publicSnapshot), cwd);
   // Upgrade detection (review M4): what the manifest held before this command, for the field line after it.
-  stashBefore(command, pub, input.cwd || process.cwd(), opts.stateDir, opts.now);
+  stashBefore(command, pub, cwd, opts.stateDir, opts.now);
+  const cache = opts.cache || visibilityCache(input.session_id, opts.stateDir);
+  const manifest = new Set(Object.keys(manifestDeps(cwd)));
+  // A name npm doesn't show anonymously (review M1): already a dependency, or in a scope with its own token, is the
+  // person's private package (allowed, nothing searched); a new scoped name while they hold an npm token may be theirs
+  // or a typo, so they're asked; otherwise it doesn't exist for them either, and it's blocked as a likely typo.
+  const notPublic = (name) => {
+    const scope = name.startsWith('@') ? name.split('/')[0] : null;
+    if (manifest.has(name) || (scope && conf.authScopes?.includes(scope))) return 'skip';
+    return scope && conf.npmAuth ? 'ask' : undefined;
+  };
   let current = pub[0]?.name;
   try {
     for (const spec of pub) {
       current = spec.name;
-      const r = await checkPackage(spec, opts);
+      const r = await checkPackage(spec, { ...opts, cache, notPublic });
       if (!r) continue;
+      if (r.kind === 'private') {
+        return {
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
+            `${pad('Not public')}${r.name} isn't on public npm (private, or a typo)`,
+            `${pad('Why')}allow it if it's your private package; nothing was installed`,
+          ].join('\n') },
+          systemMessage: `Kleronic: ${r.name} isn't on public npm; allow it if it's yours`,
+        };
+      }
       let fixCmd, why, head;
       if (r.kind === 'missing') {
         head = `${r.name} does not exist on npm (likely typo)`;
@@ -343,32 +543,50 @@ export function readManifest(dir) {
   const lock = lockVersions(dir, deps);
   const priv = new Set(lock.private);
   const list = Object.entries(deps).map(([name, range]) => ({ name, version: lock.versions[name], range, ...(priv.has(name) ? { private: true } : {}) }));
-  return { appName: String(pj.name || 'this app'), deps, list, lockfile: lock.kind };
+  return { appName: String(pj.name || 'this app'), deps, list, lockfile: lock.kind, ...(lock.tooBig ? { tooBig: true } : {}) };
 }
 
 export async function sessionCard(input, opts = {}) {
   const dir = input?.cwd || process.cwd();
   if (!existsSync(join(dir, 'package.json'))) return null;
   const t0 = Date.now();
-  const { appName, deps, list, lockfile } = readManifest(dir);
+  // Every network step fits inside the SessionStart hook's 15 s limit, with room to print: each request gets at most
+  // what's left of this budget, and whatever didn't answer in it is reported as unchecked.
+  const deadline = t0 + (opts.budgetMs || 12000);
+  const left = (ms) => Math.max(1, Math.min(ms, deadline - Date.now()));
+  const { appName, deps, list, lockfile, tooBig } = readManifest(dir);
   const conf = opts.conf || loadRegistryConf(dir);
-  const pub = publicOnly(list.filter((d) => d.version && !d.private), conf, opts.publicSnapshot);
+  const f = opts.fetch || fetch;
+  const ms = opts.ms || 8000;
+  const versioned = list.filter((d) => d.version && !d.private);
+  const cfgPub = publicOnly(versioned, conf, opts.publicSnapshot);
+  // Only names npm shows to anyone go to OSV (review M1: private scopes hosted on npm itself look public to every
+  // config and lockfile). Not public: skipped as private. No answer: never sent, reported as unchecked.
+  const cache = opts.cache || visibilityCache(input?.session_id, opts.stateDir);
+  const vis = cfgPub.length ? await npmVisibility(cfgPub.map((d) => d.name), { fetch: f, ms: left(Math.min(ms, 2500)), budgetMs: left(4000), cache }) : {};
+  const pub = cfgPub.filter((d) => vis[d.name] === 'public');
+  const npmUnknown = cfgPub.filter((d) => vis[d.name] === 'unknown').map((d) => d.name);
+  // Private: the lockfile says so, a registry config maps it off npm, or npm doesn't show it anonymously.
+  const privCount = list.filter((d) => d.private).length + (versioned.length - cfgPub.length) + cfgPub.filter((d) => vis[d.name] === 'private').length;
+  const noVersion = list.filter((d) => !d.version && !d.private).length;
   const stack = [...new Set(STACK.filter(([n]) => deps[n]).map(([n, f]) => f(deps[n])))];
   const fix = [];
   // Packages with advisories whose details didn't all load (timeout, error, 404) or weren't read: unknown, never clear.
   // 2 Dec: one timed-out detail read printed "no High or Critical advisories" for axios 1.7.2 while the guard blocked it.
-  const unchecked = [];
+  const unchecked = [...npmUnknown];
   let checked = false;
   // Nothing to send (no lockfile versions, or no public packages): OSV isn't asked, and the card says why rather than
   // blaming OSV (7 Dec: a project without package-lock.json read "OSV didn't answer" on a working network). bun.lockb is
   // binary and never parsed: the card says so rather than guessing versions.
   const skip = !list.length ? 'nothing to check: no dependencies'
-    : !list.some((d) => d.version) ? (lockfile === 'bun.lockb' ? "couldn't check advisories: bun.lockb is binary, versions not read" : "couldn't check advisories: no lockfile versions to check")
-    : !pub.length ? 'nothing to check: no public registry packages' : null;
+    : !list.some((d) => d.version || d.private) ? (lockfile === 'bun.lockb' ? "couldn't check advisories: bun.lockb is binary, versions not read"
+      : tooBig ? "couldn't check advisories: lockfile over 128 MiB, not read" : "couldn't check advisories: no lockfile versions to check")
+    : !pub.length && !npmUnknown.length ? 'nothing to check: no public registry packages'
+    : !pub.length ? "couldn't check advisories: npm didn't answer" : null;
+  // What the check didn't cover, so the count never reads as the whole project (review M3).
+  const skipped = [privCount && `${privCount} private`, noVersion && `${noVersion} with no registry version`].filter(Boolean).join(', ');
   if (!skip) try {
-    const f = opts.fetch || fetch;
-    const ms = opts.ms || 8000;
-    const r = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: pub.map((d) => ({ package: { name: d.name, ecosystem: 'npm' }, version: d.version })) }) }, ms);
+    const r = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: pub.map((d) => ({ package: { name: d.name, ecosystem: 'npm' }, version: d.version })) }) }, left(ms));
     const results = r.body?.results;
     if (Array.isArray(results) && results.length === pub.length) {
       const ids = results.map((x, i) => [pub[i], (x?.vulns || []).map((v) => String(v.id))]).filter(([, v]) => v.length);
@@ -376,7 +594,7 @@ export async function sessionCard(input, opts = {}) {
       for (const [dep] of ids.slice(CARD_MAX_DEPS)) unchecked.push(dep.name);
       // Details six at a time across packages (one at a time made a slow OSV the card's whole budget).
       const jobs = read.flatMap(([, vids], d) => vids.slice(0, CARD_MAX_VULNS).map((id) => ({ d, id })));
-      const got = await pool(jobs, 6, ({ id }) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, ms).then((v) => (v.body && typeof v.body === 'object' ? v.body : null), () => null));
+      const got = await pool(jobs, 6, ({ id }) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, left(ms)).then((v) => (v.body && typeof v.body === 'object' ? v.body : null), () => null));
       const verdict = (dep, vids, vulns) => {
         const { high } = classify(vulns, dep.version);
         // A MAL- id is malware from the batch answer alone, details or not.
@@ -389,7 +607,7 @@ export async function sessionCard(input, opts = {}) {
       // Packages whose details didn't all load get one more try through the guard's own per-package query (full advisories
       // in one answer), so the card and the guard read the same data; still unknown after that = unchecked.
       await pool(retry, 6, async ([dep, vids]) => {
-        const q = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: dep.name, ecosystem: 'npm' }, version: dep.version }) }, ms).catch(() => null);
+        const q = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: dep.name, ecosystem: 'npm' }, version: dep.version }) }, left(ms)).catch(() => null);
         const vulns = q?.body && typeof q.body === 'object' && (q.body.vulns === undefined || Array.isArray(q.body.vulns)) ? q.body.vulns || [] : null;
         if (!vulns || !verdict(dep, vids, vulns)) unchecked.push(dep.name);
       });
@@ -399,13 +617,16 @@ export async function sessionCard(input, opts = {}) {
   // Names the first unchecked package when the line fits one screen (78 columns), else counts them.
   const named = unchecked.length > 1 ? `${unchecked[0]} (+${unchecked.length - 1} more)` : unchecked[0];
   const which = named && named.length <= 36 ? named : `${unchecked.length} package${unchecked.length > 1 ? 's' : ''}`;
+  const asked = pub.length + npmUnknown.length;
   const status = skip ?? (!checked ? `couldn't check advisories: OSV didn't answer`
     : unchecked.length ? `couldn't check advisories for ${which}`
-    : `nothing: no High or Critical advisories in ${pub.length} packages`);
+    : `nothing: no High or Critical advisories in ${pub.length === list.length ? '' : `${pub.length} of `}${list.length} packages`);
   const lines = [
     `${pad('Kleronic')}${appName}${stack.length ? ` · ${stack.join(', ')}` : ''}`,
     ...(fix.length ? fix.slice(0, 3).map((l, i) => `${pad(i ? '' : 'Fix now')}${l}`) : [`${pad('Fix now')}${status}`]),
     ...(fix.length && unchecked.length ? [`${pad('Unchecked')}${which}: advisories didn't load`] : []),
+    // Private names are named nowhere, not even here: a count only.
+    ...(skipped && list.some((d) => d.version || d.private) ? [`${pad('Skipped')}${skipped}: not checked`] : []),
     `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs · clean adds silent`,
     `${pad('Sent')}package names, versions only. No code, no chats.`,
   ];
@@ -422,7 +643,7 @@ export async function sessionCard(input, opts = {}) {
     systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
       : skip ? `Kleronic: ${appName}, ${skip}`
       : !checked ? `Kleronic: couldn't check advisories for ${appName} (offline)`
-      : unchecked.length ? `Kleronic: couldn't check advisories for ${unchecked.length} of ${pub.length} packages in ${appName}`
+      : unchecked.length ? `Kleronic: couldn't check advisories for ${unchecked.length} of ${asked} packages in ${appName}`
       : `Kleronic: ${appName} checked, nothing to fix`,
     hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: lines.join('\n') },
     ms: Date.now() - t0,
@@ -581,12 +802,15 @@ export function priorVersions(specs, dir) {
   }
   return out;
 }
+/** The project's direct dependencies ({ name: range }), or {} without a readable package.json. */
+function manifestDeps(dir) {
+  try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); return { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return {}; }
+}
 /** Drops names the project's lockfile shows were installed from a non-public registry (a yarn, bun or npm lockfile
  *  records where each package came from), so a private name never leaves even when no registry config names it. */
 export function withoutLockPrivate(specs, dir) {
   if (!specs.length) return specs;
-  let deps = {};
-  try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { /* no manifest */ }
+  const deps = manifestDeps(dir);
   let priv = [];
   try { priv = lockVersions(dir, Object.fromEntries(specs.map((s) => [s.name, typeof deps[s.name] === 'string' ? deps[s.name] : '']))).private; } catch { priv = []; }
   return priv.length ? specs.filter((s) => !priv.includes(s.name)) : specs;

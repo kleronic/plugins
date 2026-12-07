@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Kleronic: what shipped apps like yours picked, kept and replaced, at every stack choice and install. Read-only; never writes to your accounts.",
   "author": {
     "name": "Kleronic"
