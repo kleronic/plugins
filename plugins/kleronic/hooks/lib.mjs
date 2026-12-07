@@ -279,7 +279,12 @@ export async function sessionCard(input, opts = {}) {
   // 2 Dec: one timed-out detail read printed "no High or Critical advisories" for axios 1.7.2 while the guard blocked it.
   const unchecked = [];
   let checked = false;
-  try {
+  // Nothing to send (no lockfile versions, or no public packages): OSV isn't asked, and the card says why rather than
+  // blaming OSV (7 Dec: a project without package-lock.json read "OSV didn't answer" on a working network).
+  const skip = !list.length ? 'nothing to check: no dependencies'
+    : !list.some((d) => d.version) ? "couldn't check advisories: no package-lock.json versions to check"
+    : !pub.length ? 'nothing to check: no public registry packages' : null;
+  if (!skip) try {
     const f = opts.fetch || fetch;
     const ms = opts.ms || 8000;
     const r = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: pub.map((d) => ({ package: { name: d.name, ecosystem: 'npm' }, version: d.version })) }) }, ms);
@@ -313,9 +318,9 @@ export async function sessionCard(input, opts = {}) {
   // Names the first unchecked package when the line fits one screen (78 columns), else counts them.
   const named = unchecked.length > 1 ? `${unchecked[0]} (+${unchecked.length - 1} more)` : unchecked[0];
   const which = named && named.length <= 36 ? named : `${unchecked.length} package${unchecked.length > 1 ? 's' : ''}`;
-  const status = !checked ? `couldn't check advisories: OSV didn't answer`
+  const status = skip ?? (!checked ? `couldn't check advisories: OSV didn't answer`
     : unchecked.length ? `couldn't check advisories for ${which}`
-    : `nothing: no High or Critical advisories in ${pub.length} packages`;
+    : `nothing: no High or Critical advisories in ${pub.length} packages`);
   const lines = [
     `${pad('Kleronic')}${appName}${stack.length ? ` · ${stack.join(', ')}` : ''}`,
     ...(fix.length ? fix.slice(0, 3).map((l, i) => `${pad(i ? '' : 'Fix now')}${l}`) : [`${pad('Fix now')}${status}`]),
@@ -334,6 +339,7 @@ export async function sessionCard(input, opts = {}) {
   lines.push(agentContext(Object.keys(deps), st));
   return {
     systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
+      : skip ? `Kleronic: ${appName}, ${skip}`
       : !checked ? `Kleronic: couldn't check advisories for ${appName} (offline)`
       : unchecked.length ? `Kleronic: couldn't check advisories for ${unchecked.length} of ${pub.length} packages in ${appName}`
       : `Kleronic: ${appName} checked, nothing to fix`,
