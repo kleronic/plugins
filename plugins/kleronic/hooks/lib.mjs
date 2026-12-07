@@ -9,6 +9,9 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync }
 import { join, resolve, dirname } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { lockVersions } from './lockfiles.mjs';
+
+export { findLockfile, lockVersions, jsonc, LOCKFILES } from './lockfiles.mjs';
 
 export const NPM = 'https://registry.npmjs.org';
 export const OSV = 'https://api.osv.dev/v1';
@@ -67,15 +70,72 @@ export function readNpmrc(text) {
   return conf;
 }
 
-/** Every npm config that could point a name at a private registry: the user's ~/.npmrc (or NPM_CONFIG_USERCONFIG),
- *  each .npmrc from the working directory up to the root, and npm_config_registry. Merged so that private wins: a
+const unq = (v) => String(v ?? '').trim().replace(/\s+#.*$/, '').replace(/^(['"])(.*)\1$/, '$2');
+const atScope = (k) => (unq(k).startsWith('@') ? unq(k) : `@${unq(k)}`);
+
+/** Yarn berry's .yarnrc.yml: top-level npmRegistryServer, and npmScopes.<scope>.npmRegistryServer. */
+export function readYarnrcYml(text) {
+  const conf = { registry: `${NPM}/`, scopes: {} };
+  let inScopes = false, scope = null;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const m = /^( *)("[^"]*"|'[^']*'|[^\s:#][^:#]*?)\s*:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const depth = m[1].length;
+    if (depth === 0) { inScopes = unq(m[2]) === 'npmScopes'; scope = null; if (unq(m[2]) === 'npmRegistryServer' && m[3]) conf.registry = unq(m[3]); continue; }
+    if (!inScopes) continue;
+    if (!m[3]) { scope = atScope(m[2]); continue; }
+    if (scope && unq(m[2]) === 'npmRegistryServer') conf.scopes[scope] = unq(m[3]);
+  }
+  return conf;
+}
+
+/** Yarn classic's .yarnrc: `registry "url"` and `"@scope:registry" "url"`. */
+export function readYarnrc(text) {
+  const conf = { registry: `${NPM}/`, scopes: {} };
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = /^\s*("[^"]+"|\S+)\s+("[^"]+"|\S+)\s*$/.exec(line);
+    if (!m || line.trim().startsWith('#')) continue;
+    const k = unq(m[1]), v = unq(m[2]);
+    if (k === 'registry') conf.registry = v;
+    const s = /^(@[^:\s]+):registry$/.exec(k);
+    if (s) conf.scopes[s[1]] = v;
+  }
+  return conf;
+}
+
+/** bun's bunfig.toml: [install] registry, and [install.scopes] entries, each a URL string or an inline table's url. */
+export function readBunfig(text) {
+  const conf = { registry: `${NPM}/`, scopes: {} };
+  let table = '';
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || l.startsWith('#')) continue;
+    const t = /^\[\s*([^\]]+?)\s*\]$/.exec(l);
+    if (t) { table = t[1].replace(/\s+/g, ''); continue; }
+    const m = /^("[^"]+"|'[^']+'|[\w@.-]+)\s*=\s*(.+)$/.exec(l);
+    if (!m) continue;
+    const url = /^\{/.test(m[2]) ? /\burl\s*=\s*("[^"]*"|'[^']*')/.exec(m[2])?.[1] : m[2];
+    if (!url) continue;
+    if (table === 'install' && unq(m[1]) === 'registry') conf.registry = unq(url);
+    if (table === 'install.scopes') conf.scopes[atScope(m[1])] = unq(url);
+  }
+  return conf;
+}
+
+/** Every package-manager config that could point a name at a private registry: the user's ~/.npmrc (or
+ *  NPM_CONFIG_USERCONFIG), ~/.yarnrc.yml, ~/.yarnrc and ~/.bunfig.toml; each .npmrc, .yarnrc.yml, .yarnrc and
+ *  bunfig.toml from the working directory up to the root; and the registry env vars. Merged so that private wins: a
  *  scope or default registry any of them maps off the public registry counts as private, whatever the others say. */
+const RC = [['.npmrc', readNpmrc], ['.yarnrc.yml', readYarnrcYml], ['.yarnrc', readYarnrc], ['bunfig.toml', readBunfig]];
 export function loadRegistryConf(dir, env = process.env, home = homedir()) {
-  const files = [env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc')];
-  for (let d = resolve(dir); ; d = dirname(d)) { files.push(join(d, '.npmrc')); if (dirname(d) === d) break; }
-  const confs = files.map((p) => { try { return existsSync(p) ? readNpmrc(readFileSync(p, 'utf8')) : null; } catch { return null; } }).filter(Boolean);
-  const envReg = env.npm_config_registry || env.NPM_CONFIG_REGISTRY;
-  if (envReg) confs.push({ registry: envReg, scopes: {} });
+  const files = [[env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc'), readNpmrc],
+    [join(home, '.yarnrc.yml'), readYarnrcYml], [join(home, '.yarnrc'), readYarnrc], [join(home, '.bunfig.toml'), readBunfig]];
+  for (let d = resolve(dir); ; d = dirname(d)) { for (const [f, r] of RC) files.push([join(d, f), r]); if (dirname(d) === d) break; }
+  const confs = files.map(([p, r]) => { try { return existsSync(p) ? r(readFileSync(p, 'utf8')) : null; } catch { return null; } }).filter(Boolean);
+  for (const envReg of [env.npm_config_registry || env.NPM_CONFIG_REGISTRY, env.YARN_NPM_REGISTRY_SERVER, env.BUN_CONFIG_REGISTRY]) {
+    if (envReg) confs.push({ registry: envReg, scopes: {} });
+  }
   const out = { registry: `${NPM}/`, scopes: {} };
   for (const c of confs) {
     if (!PUBLIC_NPM.test(c.registry)) out.registry = c.registry;
@@ -191,7 +251,7 @@ export async function guard(input, opts = {}) {
   const specs = parseInstall(command);
   if (!specs.length) return null;
   const conf = opts.conf || loadRegistryConf(input.cwd || process.cwd());
-  const pub = publicOnly(specs, conf, opts.publicSnapshot);
+  const pub = withoutLockPrivate(publicOnly(specs, conf, opts.publicSnapshot), input.cwd || process.cwd());
   // Upgrade detection (review M4): what the manifest held before this command, for the field line after it.
   stashBefore(command, pub, input.cwd || process.cwd(), opts.stateDir, opts.now);
   let current = pub[0]?.name;
@@ -255,24 +315,24 @@ const STACK = [
   ['@sentry/react-native', () => 'Sentry'], ['stripe', () => 'Stripe'], ['@clerk/clerk-expo', () => 'Clerk'],
 ];
 
-/** Direct dependencies with the versions the lockfile resolved (package-lock v2/v3 only). */
+/** Direct dependencies with the exact versions their lockfile installed (lockfiles.mjs: npm, pnpm, yarn, text bun;
+ *  in a monorepo, the workspace root's). A package the lockfile resolved from a non-public registry is marked private. */
 export function readManifest(dir) {
   const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
   const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
-  let lock = {};
-  const lp = join(dir, 'package-lock.json');
-  if (existsSync(lp)) { try { lock = JSON.parse(readFileSync(lp, 'utf8')).packages || {}; } catch { lock = {}; } }
-  const list = Object.entries(deps).map(([name, range]) => ({ name, version: lock[`node_modules/${name}`]?.version, range }));
-  return { appName: String(pj.name || 'this app'), deps, list };
+  const lock = lockVersions(dir, deps);
+  const priv = new Set(lock.private);
+  const list = Object.entries(deps).map(([name, range]) => ({ name, version: lock.versions[name], range, ...(priv.has(name) ? { private: true } : {}) }));
+  return { appName: String(pj.name || 'this app'), deps, list, lockfile: lock.kind };
 }
 
 export async function sessionCard(input, opts = {}) {
   const dir = input?.cwd || process.cwd();
   if (!existsSync(join(dir, 'package.json'))) return null;
   const t0 = Date.now();
-  const { appName, deps, list } = readManifest(dir);
+  const { appName, deps, list, lockfile } = readManifest(dir);
   const conf = opts.conf || loadRegistryConf(dir);
-  const pub = publicOnly(list.filter((d) => d.version), conf, opts.publicSnapshot);
+  const pub = publicOnly(list.filter((d) => d.version && !d.private), conf, opts.publicSnapshot);
   const stack = [...new Set(STACK.filter(([n]) => deps[n]).map(([n, f]) => f(deps[n])))];
   const fix = [];
   // Packages with advisories whose details didn't all load (timeout, error, 404) or weren't read: unknown, never clear.
@@ -280,9 +340,10 @@ export async function sessionCard(input, opts = {}) {
   const unchecked = [];
   let checked = false;
   // Nothing to send (no lockfile versions, or no public packages): OSV isn't asked, and the card says why rather than
-  // blaming OSV (7 Dec: a project without package-lock.json read "OSV didn't answer" on a working network).
+  // blaming OSV (7 Dec: a project without package-lock.json read "OSV didn't answer" on a working network). bun.lockb is
+  // binary and never parsed: the card says so rather than guessing versions.
   const skip = !list.length ? 'nothing to check: no dependencies'
-    : !list.some((d) => d.version) ? "couldn't check advisories: no package-lock.json versions to check"
+    : !list.some((d) => d.version) ? (lockfile === 'bun.lockb' ? "couldn't check advisories: bun.lockb is binary, versions not read" : "couldn't check advisories: no lockfile versions to check")
     : !pub.length ? 'nothing to check: no public registry packages' : null;
   if (!skip) try {
     const f = opts.fetch || fetch;
@@ -483,20 +544,32 @@ const PENDING_MS = 10 * 60e3;
 const pendingPath = (dir) => join(stateDirOf(dir), 'pending.json');
 const cmdKey = (command) => createHash('sha256').update(String(command)).digest('hex');
 const VER = /^[~^=v]?[0-9][0-9A-Za-z.+-]{0,40}$/;
-/** What the app's manifest held, before the command ran, for the stack-choice packages it names: the lockfile's resolved
- *  version first, else package.json's range. Public stack-choice names only (the caller passes publicOnly specs). */
+/** What the app's manifest held, before the command ran, for the stack-choice packages it names: the lockfile's exact
+ *  version first (any lockfile lockfiles.mjs reads), else package.json's range. Public stack-choice names only (the
+ *  caller passes publicOnly specs); a name the lockfile resolved from a private registry is left out. */
 export function priorVersions(specs, dir) {
   const c = choices();
-  let deps = {}, lock = {};
+  let deps = {};
   try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return {}; }
-  try { lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8')).packages || {}; } catch { lock = {}; }
+  const wanted = Object.fromEntries(specs.filter(({ name }) => c[name] && deps[name]).map(({ name }) => [name, deps[name]]));
+  const lock = Object.keys(wanted).length ? lockVersions(dir, wanted) : { versions: {}, private: [] };
   const out = {};
-  for (const { name } of specs) {
-    if (!c[name] || !deps[name]) continue;
-    const v = lock[`node_modules/${name}`]?.version || deps[name];
+  for (const name of Object.keys(wanted)) {
+    if (lock.private.includes(name)) continue;
+    const v = lock.versions[name] || deps[name];
     if (VER.test(String(v))) out[name] = String(v);
   }
   return out;
+}
+/** Drops names the project's lockfile shows were installed from a non-public registry (a yarn, bun or npm lockfile
+ *  records where each package came from), so a private name never leaves even when no registry config names it. */
+export function withoutLockPrivate(specs, dir) {
+  if (!specs.length) return specs;
+  let deps = {};
+  try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { /* no manifest */ }
+  let priv = [];
+  try { priv = lockVersions(dir, Object.fromEntries(specs.map((s) => [s.name, typeof deps[s.name] === 'string' ? deps[s.name] : '']))).private; } catch { priv = []; }
+  return priv.length ? specs.filter((s) => !priv.includes(s.name)) : specs;
 }
 function readPending(dir, now) {
   let p = {};
@@ -539,7 +612,7 @@ export async function fieldLine(input, opts = {}) {
   const c = choices();
   // The version installed: the spec's own when it names one, else what the lockfile now resolves. The version it came
   // from was stashed by the guard before the command ran (stashBefore).
-  const pub = publicOnly(specs, conf, opts.publicSnapshot).filter((s) => c[s.name]).slice(0, 20);
+  const pub = withoutLockPrivate(publicOnly(specs, conf, opts.publicSnapshot).filter((s) => c[s.name]), dir).slice(0, 20);
   const after = priorVersions(pub, dir);
   const pkgs = pub.map((s) => {
     const version = s.version && /^\d/.test(s.version) ? s.version : after[s.name] && /^\d/.test(after[s.name]) ? after[s.name] : undefined;
