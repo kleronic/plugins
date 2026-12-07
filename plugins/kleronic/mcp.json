@@ -1,0 +1,1 @@
+{ "mcpServers": { "kleronic": { "type": "streamable-http", "url": "https://kleronic-mcp.kleronic.workers.dev/mcp" } } }

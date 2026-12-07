@@ -1,0 +1,8 @@
+{
+  "name": "kleronic",
+  "owner": {"name": "Kleronic", "url": "https://kleronic.com"},
+  "description": "Kleronic for coding agents: an install guard, a session card and an advisor built on what shipped apps picked, kept and replaced. Read-only.",
+  "plugins": [
+    {"name": "kleronic", "source": "./plugins/kleronic", "description": "Install guard, session card and advisor from what worked in shipped apps. Read-only.", "category": "development"}
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "name": "kleronic",
+  "owner": { "name": "Kleronic" },
+  "plugins": [ { "name": "kleronic", "source": "./plugins/kleronic", "description": "Install guard, session card and advisor. Read-only." } ]
+}

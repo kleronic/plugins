@@ -1,0 +1,6 @@
+{
+  "name": "kleronic",
+  "plugins": [
+    { "name": "kleronic", "source": { "source": "local", "path": "./plugins/kleronic" }, "category": "Developer Tools", "policy": { "installation": "AVAILABLE", "authentication": "ON_USE" } }
+  ]
+}

@@ -1,0 +1,225 @@
+// The `kleronic` command (apps/plugin/bin/kleronic; Claude Code puts a plugin's bin/ on the Bash tool's PATH). Node, no
+// dependencies, shared state with the hooks (lib.mjs). docs/design/founder-plugin.md section 1 (sign-in, customisation).
+//
+// What it sends: `login` sends nothing of the machine's to Kleronic; GitHub's device flow runs through kleronic-mcp, which
+// keys the numeric IDs of the founder's public repos and drops the GitHub token. The first-minutes card and `sources`
+// send the stack as category:vendor pairs, as every consult does. Everything else is local, or the session alone.
+import { spawn } from 'node:child_process';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { authHeader, bumpState, sessionAllowed, choices, clearSession, endpointUrl, MOMENT_WHAT, MOMENTS, readSession, readState, stateDirOf, writeSession } from './lib.mjs';
+
+const pad = (l) => l.padEnd(11);
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+export const UNINSTALL = 'claude plugin uninstall kleronic@kleronic';
+
+/** Where the Worker lives: the MCP endpoint's origin. */
+export const originOf = (mcpUrl) => new URL(mcpUrl).origin;
+
+async function req(io, path, init = {}) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), io.ms ?? 15000);
+  try {
+    const r = await io.fetch(`${originOf(io.url)}${path}`, { ...init, signal: ctl.signal, headers: { accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}), ...(init.headers || {}) } });
+    let body = {};
+    try { body = await r.json(); } catch { body = {}; }
+    return { status: r.status, body };
+  } finally { clearTimeout(t); }
+}
+
+/** One MCP tool call; the text answer, or null. */
+async function tool(io, name, args, headers = {}) {
+  const r = await req(io, new URL(io.url).pathname, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) }).catch(() => null);
+  return r?.body?.result?.content?.[0]?.text ?? null;
+}
+
+/** The stack pairs of the app in cwd, as the session card's context line has them (taxonomy pairs only). */
+export function stackOf(cwd) {
+  let deps = {};
+  try { const pj = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return []; }
+  const c = choices();
+  return [...new Set(Object.keys(deps).map((n) => c[n]).filter(Boolean))].sort();
+}
+
+/** Opens GitHub's device page in the browser where there is one; never a shell, only GitHub URLs. */
+export function openBrowser(url, env = process.env, platform = process.platform) {
+  if (!/^https:\/\/github\.com\/[A-Za-z0-9/_-]*$/.test(url) || env.KLERONIC_NO_BROWSER || env.CI) return false;
+  if (platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return false;
+  const [cmd, args] = platform === 'darwin' ? ['open', [url]] : platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]] : ['xdg-open', [url]];
+  try { const p = spawn(cmd, args, { detached: true, stdio: 'ignore' }); p.on('error', () => {}); p.unref(); return true; } catch { return false; }
+}
+
+// ---------- commands ----------
+
+async function login(io) {
+  if (readSession(io.home)) { io.out(`${pad('Kleronic')}already signed in. \`kleronic status\` shows the session; \`kleronic logout\` ends it.`); return 0; }
+  const s = await req(io, '/auth/github/start', { method: 'POST' }).catch(() => null);
+  if (!s || s.body.status !== 'started') {
+    io.out(s?.body?.status === 'not_ready' ? `${pad('Kleronic')}sign-in isn't switched on yet. Nothing was sent; try again later.`
+      : `${pad('Kleronic')}couldn't reach Kleronic to start sign-in. Nothing was sent.`);
+    return 1;
+  }
+  const { device_code, user_code, verification_uri } = s.body;
+  let interval = Number(s.body.interval) || 5;
+  const opened = io.open(verification_uri);
+  io.out([
+    `${pad('Kleronic')}sign in with GitHub (read-only)`,
+    `${pad('Code')}${user_code}`,
+    `${pad('Open')}${verification_uri}${opened ? '  (opened in your browser)' : ''}`,
+    `${pad('Reads')}your GitHub ID and public repo IDs, once; kept only as keyed pseudonyms.`,
+    `${pad('')}The GitHub token is dropped after that read. Nothing is written to GitHub.`,
+    `${pad('Waiting')}for you to approve on GitHub...`,
+  ].join('\n'));
+  const until = io.now() + Math.min(Number(s.body.expires_in) || 900, 900) * 1000;
+  let misses = 0;
+  while (io.now() < until) {
+    await io.sleep(interval * 1000);
+    const p = await req(io, '/auth/github/poll', { method: 'POST', body: JSON.stringify({ device_code }) }).catch(() => null);
+    if (!p) { if (++misses >= 5) { io.out(`${pad('Kleronic')}lost touch with Kleronic; run \`kleronic login\` again.`); return 1; } continue; }
+    misses = 0;
+    const st = p.body.status;
+    if (st === 'pending') { if (p.body.interval) interval = Number(p.body.interval); continue; }
+    if (st === 'denied') { io.out(`${pad('Kleronic')}sign-in cancelled on GitHub. Nothing was kept.`); return 1; }
+    if (st === 'expired') { io.out(`${pad('Kleronic')}the code expired. Run \`kleronic login\` for a new one.`); return 1; }
+    if (st !== 'signed_in') { io.out(`${pad('Kleronic')}sign-in didn't finish (${String(st || p.status).replace(/[^a-z_0-9]/g, '')}). Nothing was kept; try again.`); return 1; }
+    writeSession(io.home, p.body.session, Number(p.body.expires_in_days) || 30, io.now());
+    const n = Number(p.body.matched) || 0, apps = Number(p.body.apps) || 0;
+    io.out(`${pad('Signed in')}${apps ? `${apps} of your public repos ${apps === 1 ? 'is an app' : 'are apps'} Kleronic measures${n && n !== apps ? ` (${n} new)` : ''}` : 'none of your public repos is in the record yet; your stack still is'}`);
+    // The first-minutes card (founder-plugin.md section 1), from the record, for the app in this folder.
+    const card = await tool(io, 'kleronic_brief', { first: true, stack: stackOf(io.cwd), connected: ['github'] }, authHeader(io.home, io.url));
+    if (card) io.out('\n' + card);
+    io.out(`\n${pad('Next')}your agent uses the sign-in from its next session (or /mcp, then reconnect kleronic).`);
+    return 0;
+  }
+  io.out(`${pad('Kleronic')}the code expired. Run \`kleronic login\` for a new one.`);
+  return 1;
+}
+
+async function logout(io) {
+  const h = authHeader(io.home, io.url);
+  if (h.authorization) await req(io, '/auth/session', { method: 'DELETE', headers: h }).catch(() => null);
+  clearSession(io.home);
+  io.out(`${pad('Kleronic')}signed out on this machine${h.authorization ? ' and on Kleronic\'s side' : ''}. The plugin keeps working signed out.`);
+  return 0;
+}
+
+async function status(io) {
+  const s = readSession(io.home);
+  const st = readState(io.home);
+  let who = 'signed out · `kleronic login` connects GitHub (read-only)';
+  if (s) {
+    const r = await req(io, '/auth/session', { headers: authHeader(io.home, io.url) }).catch(() => null);
+    if (r?.status === 200) who = `signed in · ${Number(r.body.apps) || 0} app${Number(r.body.apps) === 1 ? '' : 's'} matched · session until ${s.expires}`;
+    else if (r?.status === 401) { clearSession(io.home); who = 'signed out (the session ended on Kleronic\'s side) · `kleronic login` to sign in again'; }
+    else who = `signed in on this machine until ${s.expires} (Kleronic didn't answer just now)`;
+  }
+  io.out([
+    `${pad('Kleronic')}${who}`,
+    `${pad('Quiet')}${st.quiet ? 'on: only the guard speaks' : 'off'}`,
+    `${pad('Moments')}${MOMENTS.map((m) => `${m} ${st.muted.includes(m) ? 'muted' : 'on'}`).join(' · ')}`,
+    `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs (never muted)`,
+    `${pad('Sent')}package names, versions only. No code, no chats.`,
+  ].join('\n'));
+  return 0;
+}
+
+/** For the MCP config's headersHelper: the bearer when signed in, `{}` otherwise. Local only, never fails. */
+/** Claude Code sends these to the plugin's own .mcp.json endpoint, never to KLERONIC_MCP, so the session is read as is. */
+function headers(io) { const s = readSession(io.home); io.out(JSON.stringify(s ? { Authorization: `Bearer ${s.token}` } : {})); return 0; }
+
+function quiet(io, [arg]) {
+  if (arg !== 'on' && arg !== 'off') { io.out('usage: kleronic quiet on|off'); return 1; }
+  bumpState(io.home, (st) => { st.quiet = arg === 'on'; });
+  io.out(arg === 'on' ? `${pad('Quiet')}on. Field lines and hints are off; the guard still blocks risky installs.` : `${pad('Quiet')}off.`);
+  return 0;
+}
+
+function moments(io, [verb, type]) {
+  if (verb === 'mute' || verb === 'restore') {
+    if (!MOMENTS.includes(type)) { io.out(`usage: kleronic moments ${verb} <${MOMENTS.join('|')}>`); return 1; }
+    bumpState(io.home, (st) => { st.muted = verb === 'mute' ? [...new Set([...st.muted, type])] : st.muted.filter((m) => m !== type); });
+  } else if (verb) { io.out('usage: kleronic moments [mute|restore <type>]'); return 1; }
+  const st = readState(io.home);
+  io.out(MOMENTS.map((m, i) => `${pad(i ? '' : 'Moments')}${(st.muted.includes(m) ? 'muted' : 'on').padEnd(6)} ${m.padEnd(11)} ${MOMENT_WHAT[m]}`).concat(`${pad('')}kleronic moments mute <type> · kleronic moments restore <type>`).join('\n'));
+  return 0;
+}
+
+async function sources(io) {
+  const connected = readSession(io.home) ? ['github'] : [];
+  const t = await tool(io, 'kleronic_connect', { action: 'status', stack: stackOf(io.cwd), connected }, authHeader(io.home, io.url));
+  io.out(t ?? `${pad('Sources')}github: ${connected.length ? 'connected' : 'kleronic login'} (Kleronic didn't answer for the rest just now)`);
+  return 0;
+}
+
+/** Removes everything Kleronic holds for the founder (server first, then this machine). Asks first unless --yes. */
+async function del(io, args) {
+  if (!args.includes('--yes') && !(await io.confirm('Delete everything Kleronic holds for you, and its files on this machine? [y/N] '))) {
+    // Never names --yes: an agent reading this must hand the choice back to the builder, not skip it.
+    io.out(`${pad('Kleronic')}nothing deleted. Deleting can't be undone, so the builder confirms it: run \`kleronic delete\` in your own terminal.`);
+    return 1;
+  }
+  const h = authHeader(io.home, io.url);
+  let server = 'you weren\'t signed in, so Kleronic held nothing of yours';
+  if (h.authorization) {
+    const r = await req(io, '/auth/delete', { method: 'POST', headers: h }).catch(() => null);
+    if (r?.status === 200) server = `deleted on Kleronic's side: your sign-in, every session, and ${Number(r.body.apps) || 0} app${Number(r.body.apps) === 1 ? '' : 's'} with everything linked to them`;
+    else if (r?.status === 401) server = 'the session had already ended on Kleronic\'s side; sign in and run this again to delete server-side data';
+    else { io.out(`${pad('Kleronic')}couldn't reach Kleronic, so nothing was deleted. Run it again in a minute.`); return 1; }
+  }
+  const dir = stateDirOf(io.home);
+  for (const f of ['session.json', 'state.json', 'pending.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
+  io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone. Public repos stay measured as public software, keyed, like any other.`,
+    `${pad('Plugin')}still installed; \`kleronic uninstall\` shows how to remove it.`].join('\n'));
+  return 0;
+}
+
+function uninstall(io) {
+  io.out([`${pad('Remove')}${UNINSTALL}`, `${pad('First')}kleronic delete  (removes what Kleronic holds for you; uninstalling alone doesn't)`].join('\n'));
+  return 0;
+}
+
+const HELP = `kleronic: Kleronic in your coding agent
+  login              sign in with GitHub (read-only) for releases and benchmarks
+  logout             sign out
+  status             sign-in, quiet mode and moments
+  quiet on|off       only the guard speaks
+  moments            list moments; mute or restore one
+  sources            sources detected for this app and what each unlocks
+  delete             delete everything Kleronic holds for you
+  uninstall          how to remove the plugin`;
+
+/** Runs one command; returns the exit code. io is injectable for tests. */
+export async function main(argv, over = {}) {
+  const io = {
+    url: endpointUrl(), fetch: globalThis.fetch, home: undefined, cwd: process.cwd(), now: () => Date.now(), sleep: sleepMs,
+    out: (s) => process.stdout.write(s + '\n'), open: (u) => openBrowser(u),
+    confirm: async (q) => {
+      if (!process.stdin.isTTY) return false;
+      const { createInterface } = await import('node:readline/promises');
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try { return /^y(es)?$/i.test((await rl.question(q)).trim()); } finally { rl.close(); }
+    },
+    ...over,
+  };
+  const [cmd, ...rest] = argv;
+  // Sign-in and the session talk only to Kleronic's own endpoint (lib.mjs sessionAllowed). A KLERONIC_MCP pointing elsewhere
+  // (a cloned project's settings can set it) could relay GitHub's device code and keep the founder's session.
+  if (['login', 'logout', 'sign-out', 'status', 'delete'].includes(cmd) && !sessionAllowed(io.url)) {
+    io.out(`${pad('Kleronic')}KLERONIC_MCP points at ${String(io.url).replace(/[^\w.:/-]/g, '').slice(0, 80)}, not Kleronic. Sign-in, status and delete run only against Kleronic's own endpoint: unset KLERONIC_MCP and run it again.`);
+    return 1;
+  }
+  switch (cmd) {
+    case 'login': return login(io);
+    case 'logout': case 'sign-out': return logout(io);
+    case 'status': return status(io);
+    case 'headers': return headers(io);
+    case 'quiet': return quiet(io, rest);
+    case 'moments': return moments(io, rest);
+    case 'sources': return sources(io);
+    case 'delete': return del(io, rest);
+    case 'uninstall': return uninstall(io);
+    case undefined: case 'help': case '--help': case '-h': io.out(HELP); return 0;
+    default: io.out(`kleronic: no command "${String(cmd).replace(/[^\w-]/g, '').slice(0, 20)}"\n${HELP}`); return 1;
+  }
+}

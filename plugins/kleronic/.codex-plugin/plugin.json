@@ -1,0 +1,14 @@
+{
+  "name": "kleronic",
+  "version": "0.2.0",
+  "description": "Kleronic: what shipped apps like yours picked, kept and replaced, at every stack choice and install. Read-only; never writes to your accounts.",
+  "author": {
+    "name": "Kleronic"
+  },
+  "homepage": "https://kleronic.com",
+  "repository": "https://github.com/kleronic/plugins",
+  "license": "MIT",
+  "mcpServers": "./mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "skills": "./skills"
+}

@@ -1,0 +1,603 @@
+// Kleronic plugin hooks, day-1 dogfood build (docs/product/experience.md 2.1 to 2.3, section 8).
+// Thin by design: no dependencies, nothing written except category enums. Never fails silent: a package whose
+// advisories couldn't be read is reported as unchecked (the guard asks, the card says so), never shown as clear.
+// What may leave the machine (section 2 allowlist): registry-matched package names and
+// versions only. Never the prompt, file paths, file contents, app or repo name, git
+// remotes or private-registry names. apps/plugin/test/canary.test.ts enforces it.
+
+import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { tmpdir, homedir } from 'node:os';
+import { createHash } from 'node:crypto';
+
+export const NPM = 'https://registry.npmjs.org';
+export const OSV = 'https://api.osv.dev/v1';
+const PUBLIC_NPM = /^https?:\/\/registry\.(npmjs\.org|yarnpkg\.com)\/?$/;
+
+// ---------- install command parsing ----------
+
+const INSTALLERS = [
+  // [regex on a single command segment, index of first package token]
+  /^(?:npm|cnpm)\s+(?:i|install|add)\b/,
+  /^pnpm\s+(?:add|install|i)\b/,
+  /^yarn\s+(?:global\s+)?add\b/,
+  /^bun\s+(?:add|install|i)\b/,
+  /^npx\s+(?:--yes\s+|-y\s+)?expo\s+install\b/,
+];
+
+/** Package specs named in a shell command's install segments. */
+export function parseInstall(command) {
+  const out = [];
+  for (const raw of String(command).split(/&&|\|\||;|\|/)) {
+    const seg = raw.trim().replace(/^(?:sudo\s+)?/, '');
+    const m = INSTALLERS.map((r) => seg.match(r)).find(Boolean);
+    if (!m) continue;
+    const rest = seg.slice(m[0].length).trim().split(/\s+/).filter(Boolean);
+    for (const tok of rest) {
+      if (tok.startsWith('-')) continue;
+      if (/^(?:\.|\/|~|file:|link:|git\+|git:|github:|https?:|workspace:)/.test(tok) || tok.includes('/') && !tok.startsWith('@')) continue;
+      const spec = splitSpec(tok.replace(/^['"]|['"]$/g, ''));
+      if (spec) out.push(spec);
+    }
+  }
+  return out;
+}
+
+export function splitSpec(tok) {
+  const at = tok.lastIndexOf('@');
+  const name = at > 0 ? tok.slice(0, at) : tok;
+  const version = at > 0 ? tok.slice(at + 1) : undefined;
+  if (!/^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name)) return null;
+  return version ? { name, version } : { name };
+}
+
+// ---------- private registries ----------
+
+/** Registry config from .npmrc text: default registry and per-scope registries. */
+export function readNpmrc(text) {
+  const conf = { registry: `${NPM}/`, scopes: {} };
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const l = line.trim();
+    if (!l || l.startsWith('#') || l.startsWith(';')) continue;
+    const s = l.match(/^(@[^:\s]+):registry\s*=\s*(\S+)/);
+    if (s) { conf.scopes[s[1]] = s[2]; continue; }
+    const d = l.match(/^registry\s*=\s*(\S+)/);
+    if (d) conf.registry = d[1];
+  }
+  return conf;
+}
+
+/** Every npm config that could point a name at a private registry: the user's ~/.npmrc (or NPM_CONFIG_USERCONFIG),
+ *  each .npmrc from the working directory up to the root, and npm_config_registry. Merged so that private wins: a
+ *  scope or default registry any of them maps off the public registry counts as private, whatever the others say. */
+export function loadRegistryConf(dir, env = process.env, home = homedir()) {
+  const files = [env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc')];
+  for (let d = resolve(dir); ; d = dirname(d)) { files.push(join(d, '.npmrc')); if (dirname(d) === d) break; }
+  const confs = files.map((p) => { try { return existsSync(p) ? readNpmrc(readFileSync(p, 'utf8')) : null; } catch { return null; } }).filter(Boolean);
+  const envReg = env.npm_config_registry || env.NPM_CONFIG_REGISTRY;
+  if (envReg) confs.push({ registry: envReg, scopes: {} });
+  const out = { registry: `${NPM}/`, scopes: {} };
+  for (const c of confs) {
+    if (!PUBLIC_NPM.test(c.registry)) out.registry = c.registry;
+    for (const [k, v] of Object.entries(c.scopes)) if (!out.scopes[k] || !PUBLIC_NPM.test(v)) out.scopes[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Drop every name that could be internal: scopes mapped to a non-public registry, and,
+ * when the default registry isn't public, every name not in the public snapshot.
+ */
+export function publicOnly(specs, conf, publicSnapshot = new Set()) {
+  const defaultPublic = PUBLIC_NPM.test(conf.registry);
+  return specs.filter(({ name }) => {
+    const scope = name.startsWith('@') ? name.split('/')[0] : null;
+    if (scope && conf.scopes[scope] && !PUBLIC_NPM.test(conf.scopes[scope])) return false;
+    if (!defaultPublic && !(scope && conf.scopes[scope])) return publicSnapshot.has(name);
+    return true;
+  });
+}
+
+// ---------- network (registry names and versions only) ----------
+
+export async function getJson(fetchImpl, url, init, ms) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetchImpl(url, { ...init, signal: ctl.signal });
+    // Cancel any body we won't read, so the socket is released and nothing is left
+    // streaming when the hook process ends.
+    if (r.status === 404 || !r.ok) await r.body?.cancel?.().catch(() => {});
+    if (r.status === 404) return { status: 404 };
+    if (!r.ok) throw new Error(`http ${r.status}`);
+    return { status: r.status, body: await r.json() };
+  } finally { clearTimeout(t); }
+}
+
+const enc = (name) => name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
+
+/** High or critical advisories with a fixed version, and malware, from OSV vulns. */
+export function classify(vulns, version) {
+  const mal = vulns.filter((v) => String(v.id).startsWith('MAL-'));
+  const high = [];
+  for (const v of vulns) {
+    const sev = String(v.database_specific?.severity || '').toUpperCase();
+    if (!['HIGH', 'CRITICAL'].includes(sev)) continue;
+    const fixed = [];
+    for (const a of v.affected || []) for (const r of a.ranges || []) for (const e of r.events || []) if (e.fixed) fixed.push(e.fixed);
+    if (fixed.length) high.push({ id: v.aliases?.find((x) => x.startsWith('CVE-')) || v.id, sev, fixed: maxVersion(fixed, version) });
+  }
+  return { mal, high };
+}
+
+// Smallest fixed version at or above the installed one (falls back to the largest).
+export function maxVersion(list, current) {
+  const sorted = [...new Set(list)].sort(cmpVer);
+  return (current && sorted.find((v) => cmpVer(v, current) > 0)) || sorted[sorted.length - 1];
+}
+export function cmpVer(a, b) {
+  const pa = String(a).split(/[.-]/).map((x) => (/^\d+$/.test(x) ? +x : x));
+  const pb = String(b).split(/[.-]/).map((x) => (/^\d+$/.test(x) ? +x : x));
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] ?? 0, y = pb[i] ?? 0;
+    if (x === y) continue;
+    if (typeof x === 'number' && typeof y === 'number') return x - y;
+    return String(x) < String(y) ? -1 : 1;
+  }
+  return 0;
+}
+
+export function editDistance(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+
+/** Check one public package. Returns null when clean, or a block. */
+export async function checkPackage(spec, { fetch: f = fetch, ms = 2500 } = {}) {
+  const meta = await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, ms);
+  if (meta.status === 404) {
+    let suggestion;
+    const s = await getJson(f, `${NPM}/-/v1/search?text=${encodeURIComponent(spec.name)}&size=10`, {}, ms).catch(() => null);
+    const cands = (s?.body?.objects || []).map((o) => o.package?.name).filter(Boolean);
+    // Compare the whole name, the bare name and the scope, so a typo of a scoped package's
+    // old unscoped name (react-native-async-storge) still finds it.
+    const parts = (n) => [n, n.replace(/^@[^/]+\//, ''), n.startsWith('@') ? n.slice(1).split('/')[0] : n];
+    const dist = (n) => Math.min(...parts(n).map((p) => editDistance(p, spec.name)));
+    const best = cands.map((n) => [n, dist(n)]).sort((a, b) => a[1] - b[1])[0];
+    if (best && best[1] <= 3) suggestion = best[0];
+    return { kind: 'missing', name: spec.name, suggestion };
+  }
+  const version = spec.version && /^\d/.test(spec.version) ? spec.version : meta.body?.['dist-tags']?.latest;
+  const osv = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: spec.name, ecosystem: 'npm' }, ...(version ? { version } : {}) }) }, ms);
+  // OSV answers {} when a version has no advisories; anything else without a vulns list is unknown, never clear.
+  if (!osv.body || typeof osv.body !== 'object' || (osv.body.vulns !== undefined && !Array.isArray(osv.body.vulns))) throw new Error('advisories unreadable');
+  const { mal, high } = classify(osv.body.vulns || [], version);
+  if (mal.length) return { kind: 'malware', name: spec.name, id: mal[0].id };
+  if (high.length) return { kind: 'cve', name: spec.name, version, ...high[0] };
+  return null;
+}
+
+// ---------- hook outputs ----------
+
+const pad = (l) => l.padEnd(11);
+
+/** Guard: PreToolUse on Bash. Returns hook JSON or null (allow silently). */
+export async function guard(input, opts = {}) {
+  if (input?.tool_name !== 'Bash') return null;
+  const command = String(input.tool_input?.command || '');
+  const specs = parseInstall(command);
+  if (!specs.length) return null;
+  const conf = opts.conf || loadRegistryConf(input.cwd || process.cwd());
+  const pub = publicOnly(specs, conf, opts.publicSnapshot);
+  // Upgrade detection (review M4): what the manifest held before this command, for the field line after it.
+  stashBefore(command, pub, input.cwd || process.cwd(), opts.stateDir, opts.now);
+  let current = pub[0]?.name;
+  try {
+    for (const spec of pub) {
+      current = spec.name;
+      const r = await checkPackage(spec, opts);
+      if (!r) continue;
+      let fixCmd, why, head;
+      if (r.kind === 'missing') {
+        head = `${r.name} does not exist on npm (likely typo)`;
+        fixCmd = r.suggestion ? command.replace(r.name, r.suggestion) : undefined;
+        why = 'nonexistent names are a slopsquatting risk; nothing was installed';
+      } else if (r.kind === 'malware') {
+        head = `${r.name} is flagged as malware (${r.id})`;
+        why = 'known malicious package; nothing was installed';
+      } else {
+        head = `${r.name}@${r.version} has a ${r.sev === 'CRITICAL' ? 'Critical' : 'High'} ${r.id}`;
+        fixCmd = command.replace(new RegExp(`${r.name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(@\\S+)?`), `${r.name}@${r.fixed}`);
+        why = `fixed in ${r.fixed}; nothing was installed`;
+      }
+      bumpState(opts.stateDir, (st) => { st.blocks = (st.blocks || 0) + 1; });
+      const reason = [`${pad('Blocked')}${head}`, ...(fixCmd ? [`${pad('Run')}${fixCmd}`] : []), `${pad('Why')}${why}`].join('\n');
+      return {
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+        systemMessage: `Kleronic blocked ${r.name}: ${r.kind === 'missing' ? 'not on npm' : r.kind === 'malware' ? 'malware' : r.id}`,
+      };
+    }
+  } catch {
+    // Fails closed to a question, not a block: a registry or advisory service that didn't answer leaves the package
+    // unchecked, and an unchecked add is never let through as if clean (2 Dec). The person decides; nothing is installed yet.
+    return {
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
+        `${pad('Unchecked')}couldn't check advisories for ${current}`,
+        `${pad('Why')}npm or OSV didn't answer in time; nothing was installed`,
+      ].join('\n') },
+      systemMessage: `Kleronic couldn't check advisories for ${current}`,
+    };
+  }
+  return null;
+}
+
+/** Runs `fn` over `items`, `n` at a time, in order of results. */
+async function pool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); } }));
+  return out;
+}
+
+/** The card reads advisory details for at most this many affected packages and advisories each; the rest are unchecked. */
+export const CARD_MAX_DEPS = 12;
+export const CARD_MAX_VULNS = 5;
+
+// ---------- session-start card (2.1) ----------
+
+const STACK = [
+  ['expo', (v) => `Expo ${String(v).replace(/^[~^]/, '').split('.')[0]}`],
+  ['next', () => 'Next.js'], ['@supabase/supabase-js', () => 'Supabase'], ['firebase', () => 'Firebase'],
+  ['react-native-purchases', () => 'RevenueCat'], ['posthog-react-native', () => 'PostHog'], ['posthog-js', () => 'PostHog'],
+  ['@sentry/react-native', () => 'Sentry'], ['stripe', () => 'Stripe'], ['@clerk/clerk-expo', () => 'Clerk'],
+];
+
+/** Direct dependencies with the versions the lockfile resolved (package-lock v2/v3 only). */
+export function readManifest(dir) {
+  const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
+  let lock = {};
+  const lp = join(dir, 'package-lock.json');
+  if (existsSync(lp)) { try { lock = JSON.parse(readFileSync(lp, 'utf8')).packages || {}; } catch { lock = {}; } }
+  const list = Object.entries(deps).map(([name, range]) => ({ name, version: lock[`node_modules/${name}`]?.version, range }));
+  return { appName: String(pj.name || 'this app'), deps, list };
+}
+
+export async function sessionCard(input, opts = {}) {
+  const dir = input?.cwd || process.cwd();
+  if (!existsSync(join(dir, 'package.json'))) return null;
+  const t0 = Date.now();
+  const { appName, deps, list } = readManifest(dir);
+  const conf = opts.conf || loadRegistryConf(dir);
+  const pub = publicOnly(list.filter((d) => d.version), conf, opts.publicSnapshot);
+  const stack = [...new Set(STACK.filter(([n]) => deps[n]).map(([n, f]) => f(deps[n])))];
+  const fix = [];
+  // Packages with advisories whose details didn't all load (timeout, error, 404) or weren't read: unknown, never clear.
+  // 2 Dec: one timed-out detail read printed "no High or Critical advisories" for axios 1.7.2 while the guard blocked it.
+  const unchecked = [];
+  let checked = false;
+  try {
+    const f = opts.fetch || fetch;
+    const ms = opts.ms || 8000;
+    const r = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: pub.map((d) => ({ package: { name: d.name, ecosystem: 'npm' }, version: d.version })) }) }, ms);
+    const results = r.body?.results;
+    if (Array.isArray(results) && results.length === pub.length) {
+      const ids = results.map((x, i) => [pub[i], (x?.vulns || []).map((v) => String(v.id))]).filter(([, v]) => v.length);
+      const read = ids.slice(0, CARD_MAX_DEPS);
+      for (const [dep] of ids.slice(CARD_MAX_DEPS)) unchecked.push(dep.name);
+      // Details six at a time across packages (one at a time made a slow OSV the card's whole budget).
+      const jobs = read.flatMap(([, vids], d) => vids.slice(0, CARD_MAX_VULNS).map((id) => ({ d, id })));
+      const got = await pool(jobs, 6, ({ id }) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, ms).then((v) => (v.body && typeof v.body === 'object' ? v.body : null), () => null));
+      const verdict = (dep, vids, vulns) => {
+        const { high } = classify(vulns, dep.version);
+        // A MAL- id is malware from the batch answer alone, details or not.
+        if (vids.some((id) => id.startsWith('MAL-'))) fix.push(`${dep.name} ${dep.version} is flagged as malware; remove it`);
+        else if (high[0]) fix.push(`${dep.name} ${dep.version} has a ${high[0].sev === 'CRITICAL' ? 'Critical' : 'High'} CVE; agent can run: npm i ${dep.name}@${high[0].fixed}`);
+        else return vulns.length >= vids.length;
+        return true;
+      };
+      const retry = read.filter(([dep, vids], d) => !verdict(dep, vids, got.filter((v, j) => v && jobs[j].d === d)));
+      // Packages whose details didn't all load get one more try through the guard's own per-package query (full advisories
+      // in one answer), so the card and the guard read the same data; still unknown after that = unchecked.
+      await pool(retry, 6, async ([dep, vids]) => {
+        const q = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: dep.name, ecosystem: 'npm' }, version: dep.version }) }, ms).catch(() => null);
+        const vulns = q?.body && typeof q.body === 'object' && (q.body.vulns === undefined || Array.isArray(q.body.vulns)) ? q.body.vulns || [] : null;
+        if (!vulns || !verdict(dep, vids, vulns)) unchecked.push(dep.name);
+      });
+      checked = true;
+    }
+  } catch { checked = false; /* the card still renders from local manifests, saying advisories weren't checked */ }
+  // Names the first unchecked package when the line fits one screen (78 columns), else counts them.
+  const named = unchecked.length > 1 ? `${unchecked[0]} (+${unchecked.length - 1} more)` : unchecked[0];
+  const which = named && named.length <= 36 ? named : `${unchecked.length} package${unchecked.length > 1 ? 's' : ''}`;
+  const status = !checked ? `couldn't check advisories: OSV didn't answer`
+    : unchecked.length ? `couldn't check advisories for ${which}`
+    : `nothing: no High or Critical advisories in ${pub.length} packages`;
+  const lines = [
+    `${pad('Kleronic')}${appName}${stack.length ? ` · ${stack.join(', ')}` : ''}`,
+    ...(fix.length ? fix.slice(0, 3).map((l, i) => `${pad(i ? '' : 'Fix now')}${l}`) : [`${pad('Fix now')}${status}`]),
+    ...(fix.length && unchecked.length ? [`${pad('Unchecked')}${which}: advisories didn't load`] : []),
+    `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs · clean adds silent`,
+    `${pad('Sent')}package names, versions only. No code, no chats.`,
+  ];
+  const st = readState(opts.stateDir);
+  // The card never asks (founder-plugin.md 1): what sign-in unlocks is named once, in the first session, and only once
+  // `kleronic login` exists; naming a command that doesn't work yet would be a false claim.
+  if (!st.firstShown) {
+    if (LOGIN_LIVE && !readSession(opts.stateDir)) lines.push(`${pad('Next')}kleronic login  (GitHub, read-only) adds releases and benchmarks`);
+    lines.push(`${pad('Ask')}ask Kleronic anything about your stack: /kleronic`);
+    bumpState(opts.stateDir, (x) => { x.firstShown = new Date().toISOString().slice(0, 10); });
+  }
+  lines.push(agentContext(Object.keys(deps), st));
+  return {
+    systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
+      : !checked ? `Kleronic: couldn't check advisories for ${appName} (offline)`
+      : unchecked.length ? `Kleronic: couldn't check advisories for ${unchecked.length} of ${pub.length} packages in ${appName}`
+      : `Kleronic: ${appName} checked, nothing to fix`,
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: lines.join('\n') },
+    ms: Date.now() - t0,
+  };
+}
+
+// ---------- decision-time hint (2.3): no network, no prompt stored ----------
+
+const VERBS = /\b(add|adding|choose|choosing|pick|picking|which|switch|switching|replace|replacing|set up|setting up|setup|integrate|integrating)\b/i;
+export const CATEGORIES = {
+  auth: /\b(auth|authentication|login|sign[- ]?in)\b/i,
+  vector: /\b(vector|embeddings?)\b/i,
+  database: /\b(database|db|postgres|orm)\b/i,
+  payments: /\b(payments?|billing|subscriptions?|checkout|paywall)\b/i,
+  email: /\b(email|e-mail|transactional mail)\b/i,
+  analytics: /\b(analytics|tracking|telemetry)\b/i,
+  ai_sdk: /\b(ai sdk|llm|openai|anthropic|model provider)\b/i,
+  queue: /\b(queue|background jobs?|cron)\b/i,
+  hosting: /\b(hosting|deploy(?:ment)? target|host)\b/i,
+  pricing: /\b(pricing|price points?|plans?)\b/i,
+};
+
+export function matchCategory(prompt) {
+  if (!VERBS.test(prompt)) return null;
+  for (const [cat, re] of Object.entries(CATEGORIES)) if (re.test(prompt)) return cat;
+  return null;
+}
+
+export function stateFile(sessionId, dir = tmpdir()) {
+  return join(dir, `kleronic-hint-${createHash('sha256').update(String(sessionId || 'none')).digest('hex').slice(0, 16)}.json`);
+}
+
+export function promptHint(input, { stateDir = tmpdir(), home } = {}) {
+  const cat = matchCategory(String(input?.prompt || ''));
+  if (!cat) return null;
+  const st = readState(home);
+  if (st.quiet || st.muted.includes('advise')) return null;
+  const file = stateFile(input?.session_id, stateDir);
+  let seen = [];
+  try { seen = JSON.parse(readFileSync(file, 'utf8')); } catch { seen = []; }
+  if (seen.includes(cat) || cat === 'pricing') return null; // no pricing cells yet: nothing to consult
+  try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, JSON.stringify([...seen, cat])); } catch { /* fail open */ }
+  const label = cat === 'ai_sdk' ? 'AI SDK' : cat;
+  return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like a ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat === 'vector' ? 'vector-db' : cat === 'queue' ? 'jobs' : cat} and the stack from the Kleronic context line.` } };
+}
+
+// ---------- local state (founder-plugin.md section 4): counts and ask dates only, never names or text ----------
+
+export const stateDirOf = (dir) => dir || process.env.KLERONIC_HOME || join(homedir(), '.kleronic');
+const SOURCES = ['github', 'revenuecat', 'posthog', 'polar', 'paddle', 'stripe', 'supabase', 'vercel', 'cloudflare'];
+/** Proactive moments the builder can mute (`kleronic moments mute <type>`), each with what it silences on this machine.
+ *  The guard's blocks are never mutable, and quiet mode never silences them either. */
+export const MOMENTS = ['guard_line', 'advise', 'earned_ask'];
+export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'hint to ask Kleronic at a stack choice', earned_ask: 'connect asks at the end of answers' };
+export function readState(dir) {
+  try {
+    const s = JSON.parse(readFileSync(join(stateDirOf(dir), 'state.json'), 'utf8'));
+    // Read back only the fixed shape, whatever the file holds.
+    const out = { blocks: Number.isInteger(s.blocks) ? s.blocks : 0, lines: Number.isInteger(s.lines) ? s.lines : 0, declined: {}, asked: {},
+      quiet: s.quiet === true, muted: Array.isArray(s.muted) ? MOMENTS.filter((m) => s.muted.includes(m)) : [], ...(typeof s.firstShown === 'string' ? { firstShown: s.firstShown.slice(0, 10) } : {}) };
+    for (const k of SOURCES) {
+      if (Number.isInteger(s.declined?.[k])) out.declined[k] = s.declined[k];
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(s.asked?.[k] ?? ''))) out.asked[k] = s.asked[k];
+    }
+    return out;
+  } catch { return { blocks: 0, lines: 0, declined: {}, asked: {}, quiet: false, muted: [] }; }
+}
+export function bumpState(dir, f) {
+  try { const st = readState(dir); f(st); mkdirSync(stateDirOf(dir), { recursive: true }); writeFileSync(join(stateDirOf(dir), 'state.json'), JSON.stringify(st)); } catch { /* fail open */ }
+}
+
+let CHOICES;
+/** npm name -> taxonomy vendor for stack choices (choices.json, built from the taxonomy). */
+export function choices() {
+  CHOICES ??= JSON.parse(readFileSync(new URL('./choices.json', import.meta.url), 'utf8'));
+  return CHOICES;
+}
+
+/** One line the agent reads (and passes to Kleronic's tools): stack vendor slugs, ask state, ledger counts. */
+export function agentContext(depNames, st) {
+  const c = choices();
+  const stack = [...new Set(depNames.map((n) => c[n]).filter(Boolean))].sort();
+  // Muting earned asks drops ask_state from the line: the server asks only when the caller sends it (review H3).
+  const ask = st.muted?.includes('earned_ask') ? '' : ` ask_state=${JSON.stringify({ declined: st.declined, asked: st.asked })}`;
+  return `Kleronic context (pass to kleronic_* tools): stack=${JSON.stringify(stack)}${ask} ledger=${JSON.stringify({ blocks: st.blocks })}`;
+}
+
+/** The hosted endpoint: endpoint.json (scripts/plugin/marketplace-tree.mjs --mcp-url rewrites it in a release), with
+ *  KLERONIC_MCP winning. */
+export function endpointUrl(env = process.env) {
+  if (env.KLERONIC_MCP) return env.KLERONIC_MCP;
+  try { const u = JSON.parse(readFileSync(new URL('../endpoint.json', import.meta.url), 'utf8')).mcp; if (/^https:\/\/[a-z0-9.-]+\/mcp$/.test(u)) return u; } catch { /* fall through */ }
+  return 'https://mcp.kleronic.com/mcp';
+}
+export const MCP_URL = endpointUrl();
+/** `kleronic login` is live (slice 2): the first session names it once, when not signed in. */
+export const LOGIN_LIVE = true;
+
+// ---------- the Kleronic session (kleronic login): ~/.kleronic/session.json, mode 0600, 30 days ----------
+
+export const SESSION_RE = /^kls_[A-Za-z0-9_-]{43}$/;
+const sessionPath = (dir) => join(stateDirOf(dir), 'session.json');
+/** The saved session, or null when absent, malformed or expired. Holds the Kleronic token and its expiry only. */
+export function readSession(dir, now = Date.now()) {
+  try {
+    const s = JSON.parse(readFileSync(sessionPath(dir), 'utf8'));
+    return SESSION_RE.test(String(s.token)) && Date.parse(s.expires) > now ? { token: s.token, expires: String(s.expires).slice(0, 10) } : null;
+  } catch { return null; }
+}
+export function writeSession(dir, token, days = 30, now = Date.now()) {
+  if (!SESSION_RE.test(token)) throw new Error('not a Kleronic session');
+  mkdirSync(stateDirOf(dir), { recursive: true, mode: 0o700 });
+  const p = sessionPath(dir);
+  writeFileSync(p, JSON.stringify({ token, expires: new Date(now + days * 864e5).toISOString().slice(0, 10) }), { mode: 0o600 });
+  try { chmodSync(p, 0o600); } catch { /* Windows: the profile folder's own ACL applies */ }
+}
+export function clearSession(dir) { try { rmSync(sessionPath(dir), { force: true }); } catch { /* nothing to remove */ } }
+/** Where the Kleronic session may go: Kleronic's own endpoints over https, or a server on this machine (the live evals).
+ *  KLERONIC_MCP can point the plugin anywhere, and a cloned project's agent settings can set it, so the session and
+ *  sign-in never follow it elsewhere (review founder-plugin-2 H1). */
+export const SESSION_HOSTS = ['mcp.kleronic.com', 'kleronic-mcp.kleronic.workers.dev'];
+export function sessionAllowed(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol === 'https:') return SESSION_HOSTS.includes(u.hostname) && !u.port && !u.username && !u.password;
+    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname) && !u.username && !u.password;
+  } catch { return false; }
+}
+/** The bearer header when signed in and `url` is a Kleronic endpoint, else nothing. */
+export const authHeader = (dir, url) => {
+  if (!sessionAllowed(url)) return {};
+  const s = readSession(dir);
+  return s ? { authorization: `Bearer ${s.token}` } : {};
+};
+
+// ---------- upgrade detection (review M4): the version a command upgrades from ----------
+
+const PENDING_MS = 10 * 60e3;
+const pendingPath = (dir) => join(stateDirOf(dir), 'pending.json');
+const cmdKey = (command) => createHash('sha256').update(String(command)).digest('hex');
+const VER = /^[~^=v]?[0-9][0-9A-Za-z.+-]{0,40}$/;
+/** What the app's manifest held, before the command ran, for the stack-choice packages it names: the lockfile's resolved
+ *  version first, else package.json's range. Public stack-choice names only (the caller passes publicOnly specs). */
+export function priorVersions(specs, dir) {
+  const c = choices();
+  let deps = {}, lock = {};
+  try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return {}; }
+  try { lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8')).packages || {}; } catch { lock = {}; }
+  const out = {};
+  for (const { name } of specs) {
+    if (!c[name] || !deps[name]) continue;
+    const v = lock[`node_modules/${name}`]?.version || deps[name];
+    if (VER.test(String(v))) out[name] = String(v);
+  }
+  return out;
+}
+function readPending(dir, now) {
+  let p = {};
+  try { p = JSON.parse(readFileSync(pendingPath(dir), 'utf8')); } catch { p = {}; }
+  return Object.fromEntries(Object.entries(p && typeof p === 'object' ? p : {}).filter(([k, v]) => /^[0-9a-f]{64}$/.test(k) && Number.isFinite(v?.at) && now - v.at < PENDING_MS));
+}
+function writePending(dir, p) {
+  try { mkdirSync(stateDirOf(dir), { recursive: true }); if (Object.keys(p).length) writeFileSync(pendingPath(dir), JSON.stringify(p)); else rmSync(pendingPath(dir), { force: true }); } catch { /* fail open */ }
+}
+/** Guard PreToolUse: keep the prior versions under the command's SHA-256 for 10 minutes. */
+export function stashBefore(command, specs, dir, stateDir, now = Date.now()) {
+  try {
+    const before = priorVersions(specs, dir);
+    const p = readPending(stateDir, now);
+    if (Object.keys(before).length) p[cmdKey(command)] = { at: now, before };
+    writePending(stateDir, p);
+  } catch { /* fail open: upgrade detection is information only */ }
+}
+/** Field line PostToolUse: the prior versions for this exact command, read once and deleted. */
+export function takeBefore(command, stateDir, now = Date.now()) {
+  const p = readPending(stateDir, now);
+  const hit = p[cmdKey(command)];
+  if (hit) { delete p[cmdKey(command)]; writePending(stateDir, p); }
+  return hit?.before && typeof hit.before === 'object' ? Object.fromEntries(Object.entries(hit.before).filter(([, v]) => VER.test(String(v)))) : undefined;
+}
+
+/** The guard's field line (2.2): PostToolUse after an install ran. Only stack-choice names leave the machine, and only
+ *  public ones; upgrades carry the version they came from. Silent on timeout or error: the security check already ran
+ *  before the install (PreToolUse), and this line is information, never a gate. */
+export async function fieldLine(input, opts = {}) {
+  if (input?.tool_name !== 'Bash') return null;
+  const command = String(input.tool_input?.command || '');
+  const specs = parseInstall(command);
+  if (!specs.length) return null;
+  const before = opts.before ?? takeBefore(command, opts.stateDir, opts.now);
+  const st = readState(opts.stateDir);
+  if (st.quiet || st.muted.includes('guard_line')) return null;
+  const dir = input.cwd || process.cwd();
+  const conf = opts.conf || loadRegistryConf(dir);
+  const c = choices();
+  // The version installed: the spec's own when it names one, else what the lockfile now resolves. The version it came
+  // from was stashed by the guard before the command ran (stashBefore).
+  const pub = publicOnly(specs, conf, opts.publicSnapshot).filter((s) => c[s.name]).slice(0, 20);
+  const after = priorVersions(pub, dir);
+  const pkgs = pub.map((s) => {
+    const version = s.version && /^\d/.test(s.version) ? s.version : after[s.name] && /^\d/.test(after[s.name]) ? after[s.name] : undefined;
+    return { name: s.name, ...(version ? { version } : {}), ...(before?.[s.name] ? { upgrade_from: before[s.name] } : {}) };
+  });
+  if (!pkgs.length) return null;
+  const f = opts.fetch || fetch;
+  let a;
+  try {
+    const r = await getJson(f, opts.url || MCP_URL, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, opts.url || MCP_URL) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_check_packages', arguments: { packages: pkgs } } }) }, opts.ms || 250);
+    a = r.body?.result?.structuredContent;
+  } catch { return null; }
+  if (!a || !Array.isArray(a.lines)) return null;
+  const head = a.lines[0];
+  const shown = head ? (head.state === 'published' && head.fig ? `${head.label} ${Math.round(head.fig.value * 100)}% (${Math.round(head.fig.ci[0] * 100)}–${Math.round(head.fig.ci[1] * 100)}%, n ${head.fig.n})` : `no published field data for ${pkgs[0].name} yet`) : null;
+  const text = r2text(a);
+  if (!text) return null;
+  bumpState(opts.stateDir, (st) => { st.lines = (st.lines || 0) + 1; });
+  return { systemMessage: `Kleronic: ${shown ?? a.notes?.[0] ?? 'checked'}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
+}
+const r2text = (a) => [
+  ...a.lines.slice(0, 6).map((l) => (l.state === 'published' && l.fig ? `${l.label}: ${Math.round(l.fig.value * 100)}% (${Math.round(l.fig.ci[0] * 100)}–${Math.round(l.fig.ci[1] * 100)}%, n ${l.fig.n}, to ${l.fig.period[1]})` : `${l.label}: held, not enough shipped apps yet`)),
+  ...(a.notes || []).slice(0, 3),
+].join('\n') || null;
+
+/** Records what the builder did with an ask (PostToolUse on Kleronic's own tools): a decline, or the date an ask was shown. */
+export function recordAsk(input, opts = {}) {
+  const name = String(input?.tool_name || '');
+  if (!/kleronic.*__kleronic_(connect|brief)$/.test(name)) return null;
+  const today = new Date(opts.now ?? Date.now()).toISOString().slice(0, 10);
+  if (name.endsWith('_connect') && input.tool_input?.action === 'decline' && SOURCES.includes(input.tool_input?.source)) {
+    bumpState(opts.stateDir, (st) => { st.declined[input.tool_input.source] = (st.declined[input.tool_input.source] || 0) + 1; });
+  }
+  const resp = input.tool_response;
+  const sc = resp?.structuredContent ?? (Array.isArray(resp) ? null : resp?.result?.structuredContent);
+  // Hosts differ in what they hand a PostToolUse hook for an MCP tool (structured content, or only the text blocks):
+  // the ask's own fixed wording names the source in the text too.
+  const text = (Array.isArray(resp) ? resp : Array.isArray(resp?.content) ? resp.content : []).map((b) => (typeof b?.text === 'string' ? b.text : '')).join('\n')
+    || (typeof resp === 'string' ? resp : '');
+  const m = /isn't connected\. Connecting it \(read-only\) adds .*Run `kleronic (login|connect ([a-z]+))`, or say no\./.exec(text);
+  const src = sc?.ask?.source ?? (m ? (m[1] === 'login' ? 'github' : m[2]) : undefined);
+  let changed = name.endsWith('_connect') && input.tool_input?.action === 'decline' && SOURCES.includes(input.tool_input?.source);
+  if (name.endsWith('_brief') && SOURCES.includes(src)) { bumpState(opts.stateDir, (st) => { st.asked[src] = today; }); changed = true; }
+  if (!changed) return null;
+  // The session card's context line is stale once an ask is shown or declined: hand the agent the current state, so a
+  // second consult in the same session can't ask again (once per source per 30 days, two in all).
+  const st = readState(opts.stateDir);
+  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `Kleronic ask_state is now ${JSON.stringify({ declined: st.declined, asked: st.asked })}: pass this one to kleronic_* tools from here on.` } };
+}
+
+// ---------- entry helper ----------
+
+export async function runHook(fn) {
+  let raw = '';
+  for await (const chunk of process.stdin) raw += chunk;
+  let out = null;
+  try { out = await fn(JSON.parse(raw || '{}')); } catch { out = null; }
+  if (out) { delete out.ms; process.stdout.write(JSON.stringify(out)); }
+  // Exit by letting the event loop drain, never process.exit(): exiting while fetch still
+  // has work in flight (a socket or DNS lookup closing) makes Node on Windows call
+  // uv_async_send on a closed handle and abort with 0xC0000409 (nodejs/node#56645).
+  // Idle keep-alive sockets are unref'd, so this costs no time. The unref'd timer is only
+  // a backstop if something ever hangs: it can't keep the process alive by itself.
+  process.exitCode = 0;
+  setTimeout(() => process.exit(0), 10000).unref();
+}
