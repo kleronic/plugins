@@ -4,7 +4,7 @@ export type RegistryConf = { registry: string; scopes: Record<string, string>; n
 export type Visibility = 'public' | 'private' | 'unknown';
 export type VisibilityCache = { get(name: string): 'public' | 'private' | undefined; set(name: string, v: Visibility): void; save(): void };
 export type FetchLike = (url: string, init?: any) => Promise<{ ok: boolean; status: number; json(): Promise<any>; body?: { cancel?(): Promise<void> } | null }>;
-export type Opts = { fetch?: FetchLike; ms?: number; budgetMs?: number; cache?: VisibilityCache; notPublic?: (name: string) => 'skip' | 'ask' | undefined; conf?: RegistryConf; publicSnapshot?: Set<string>; stateDir?: string; url?: string; before?: Record<string, string>; now?: number };
+export type Opts = { fetch?: FetchLike; ms?: number; budgetMs?: number; deadline?: number; cache?: VisibilityCache; notPublic?: (name: string) => 'skip' | 'ask' | undefined; conf?: RegistryConf; publicSnapshot?: Set<string>; stateDir?: string; url?: string; before?: Record<string, string>; now?: number };
 export type State = { blocks: number; lines: number; declined: Record<string, number>; asked: Record<string, string>; quiet: boolean; muted: string[]; firstShown?: string };
 export type HookOut = { hookSpecificOutput?: Record<string, any>; systemMessage?: string; ms?: number } | null;
 export type HookInput = { tool_name?: string; tool_input?: { command?: string; action?: string; source?: string }; tool_response?: any; cwd?: string; prompt?: string; session_id?: string };
@@ -22,9 +22,13 @@ export function npmVisibility(names: string[], opts?: { fetch?: FetchLike; ms?: 
 export function visibilityCache(sessionId: string | undefined, stateDir?: string, now?: number): VisibilityCache;
 export function loadRegistryConf(dir: string, env?: Record<string, string | undefined>, home?: string): RegistryConf;
 export function publicOnly<T extends Spec>(specs: T[], conf: RegistryConf, publicSnapshot?: Set<string>): T[];
-export function classify(vulns: any[], version?: string): { mal: any[]; high: { id: string; sev: string; fixed: string }[] };
+export function classify(vulns: any[]): { mal: any[]; high: { id: string; sev: string }[] };
+export function parseVer(v: unknown): { major: number; minor: number; patch: number; pre: string[] } | null;
 export function cmpVer(a: string, b: string): number;
-export function maxVersion(list: string[], current?: string): string;
+export function affects(vuln: any, name: string, version: string): boolean | null;
+export type Fix = { kind: 'fix'; version: string; tier: 'same' | 'older' | 'major' | 'older-major' } | { kind: 'none' } | { kind: 'unknown'; why: string };
+export function safeFix(name: string, version: string, vulns: any[], versions: Record<string, { deprecated?: unknown }> | null | undefined): Fix;
+export function findFix(name: string, version: string | undefined, opts?: { fetch?: FetchLike; ms?: number; meta?: any; seen?: any[] }): Promise<Fix>;
 export function editDistance(a: string, b: string): number;
 export function getJson(fetchImpl: FetchLike, url: string, init: any, ms: number): Promise<{ status: number; body?: any }>;
 export function checkPackage(spec: Spec, opts?: Opts): Promise<any>;

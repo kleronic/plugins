@@ -16,11 +16,15 @@ export const UNINSTALL = 'claude plugin uninstall kleronic@kleronic';
 /** Where the Worker lives: the MCP endpoint's origin. */
 export const originOf = (mcpUrl) => new URL(mcpUrl).origin;
 
+/** The CLI names itself so its calls count as `cli` (kleronic-mcp's ops.service_daily, migration 0028); Kleronic's own
+ *  checks set KLERONIC_INTERNAL=1 so theirs count apart as internal and stay out of every usage figure. Nothing else. */
+export const CLIENT_HEADERS = { 'user-agent': 'kleronic-cli', ...(globalThis.process?.env?.KLERONIC_INTERNAL === '1' ? { 'x-kleronic-internal': '1' } : {}) };
+
 async function req(io, path, init = {}) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), io.ms ?? 15000);
   try {
-    const r = await io.fetch(`${originOf(io.url)}${path}`, { ...init, signal: ctl.signal, headers: { accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}), ...(init.headers || {}) } });
+    const r = await io.fetch(`${originOf(io.url)}${path}`, { ...init, signal: ctl.signal, headers: { accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}), ...CLIENT_HEADERS, ...(init.headers || {}) } });
     let body = {};
     try { body = await r.json(); } catch { body = {}; }
     return { status: r.status, body };

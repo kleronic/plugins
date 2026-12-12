@@ -366,35 +366,153 @@ export function visibilityCache(sessionId, stateDir, now = Date.now()) {
   };
 }
 
-/** High or critical advisories with a fixed version, and malware, from OSV vulns. */
-export function classify(vulns, version) {
+const sevOf = (v) => String(v?.database_specific?.severity || '').toUpperCase();
+const isBad = (v) => !v?.withdrawn && (String(v?.id).startsWith('MAL-') || ['HIGH', 'CRITICAL'].includes(sevOf(v)));
+
+/** Malware, and High or Critical advisories, from OSV vulns (withdrawn ones don't count). Whether a version clears
+ *  them is `safeFix`'s job: the first advisory's own fixed version can be hit by another (12 Dec: axios 1.16.0). */
+export function classify(vulns) {
   const mal = vulns.filter((v) => String(v.id).startsWith('MAL-'));
-  const high = [];
-  for (const v of vulns) {
-    const sev = String(v.database_specific?.severity || '').toUpperCase();
-    if (!['HIGH', 'CRITICAL'].includes(sev)) continue;
-    const fixed = [];
-    for (const a of v.affected || []) for (const r of a.ranges || []) for (const e of r.events || []) if (e.fixed) fixed.push(e.fixed);
-    if (fixed.length) high.push({ id: v.aliases?.find((x) => x.startsWith('CVE-')) || v.id, sev, fixed: maxVersion(fixed, version) });
-  }
+  const high = vulns.filter((v) => !v.withdrawn && ['HIGH', 'CRITICAL'].includes(sevOf(v)))
+    .map((v) => ({ id: v.aliases?.find((x) => x.startsWith('CVE-')) || v.id, sev: sevOf(v) }));
   return { mal, high };
 }
 
-// Smallest fixed version at or above the installed one (falls back to the largest).
-export function maxVersion(list, current) {
-  const sorted = [...new Set(list)].sort(cmpVer);
-  return (current && sorted.find((v) => cmpVer(v, current) > 0)) || sorted[sorted.length - 1];
+// ---------- versions and OSV ranges ----------
+
+/** Semver parts, or null. OSV ranges may shorten versions ("0", "1.2"), so missing minor and patch read as 0. */
+export function parseVer(v) {
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(v ?? '').trim());
+  return m ? { major: +m[1], minor: +(m[2] ?? 0), patch: +(m[3] ?? 0), pre: m[4] ? m[4].split('.') : [] } : null;
 }
-export function cmpVer(a, b) {
-  const pa = String(a).split(/[.-]/).map((x) => (/^\d+$/.test(x) ? +x : x));
-  const pb = String(b).split(/[.-]/).map((x) => (/^\d+$/.test(x) ? +x : x));
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const x = pa[i] ?? 0, y = pb[i] ?? 0;
+function cmpParsed(a, b) {
+  for (const k of ['major', 'minor', 'patch']) if (a[k] !== b[k]) return a[k] - b[k];
+  // A release outranks its prereleases; prerelease fields compare numerically, then as text, shorter first.
+  if (!a.pre.length || !b.pre.length) return (b.pre.length ? 1 : 0) - (a.pre.length ? 1 : 0);
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i], y = b.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
     if (x === y) continue;
-    if (typeof x === 'number' && typeof y === 'number') return x - y;
-    return String(x) < String(y) ? -1 : 1;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    if (nx && ny) return +x - +y;
+    if (nx !== ny) return nx ? -1 : 1;
+    return x < y ? -1 : 1;
   }
   return 0;
+}
+/** Semver precedence; versions that don't parse sort before those that do, then as text. */
+export function cmpVer(a, b) {
+  const pa = parseVer(a), pb = parseVer(b);
+  if (pa && pb) return cmpParsed(pa, pb);
+  if (!pa !== !pb) return pa ? 1 : -1;
+  return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+}
+
+/** OSV's own range evaluation for one SEMVER or ECOSYSTEM range: walk the events in version order and apply each
+ *  that is at or below the version. null when an event version can't be read (the range is unknown, never clear). */
+function inRange(events, v) {
+  const evs = [];
+  for (const e of events) {
+    const kind = ['introduced', 'fixed', 'last_affected'].find((k) => e[k] !== undefined);
+    if (!kind) { if (e.limit !== undefined) continue; return null; }
+    const p = kind === 'introduced' && String(e[kind]) === '0' ? { major: -1, minor: 0, patch: 0, pre: [] } : parseVer(e[kind]);
+    if (!p) return null;
+    evs.push({ kind, p });
+  }
+  evs.sort((a, b) => cmpParsed(a.p, b.p));
+  let hit = false;
+  for (const { kind, p } of evs) {
+    const c = cmpParsed(v, p);
+    if (kind === 'introduced') { if (c >= 0) hit = true; }
+    else if (kind === 'fixed') { if (c >= 0) hit = false; }
+    else if (c > 0) hit = false; // last_affected
+  }
+  return hit;
+}
+
+/** Whether OSV advisory `vuln` covers `name@version`: any listed version or any range of any of its entries for this
+ *  npm package. true, false, or null when an entry can't be evaluated (unknown is never read as clear). */
+export function affects(vuln, name, version) {
+  const v = parseVer(version);
+  if (!v) return null;
+  let unknown = false;
+  for (const a of vuln.affected || []) {
+    if (a.package && (a.package.name !== name || (a.package.ecosystem && a.package.ecosystem !== 'npm'))) continue;
+    if ((a.versions || []).includes(version)) return true;
+    const ranges = (a.ranges || []).filter((r) => r.type !== 'GIT');
+    if (!ranges.length && !(a.versions || []).length) unknown = true;
+    for (const r of ranges) {
+      const hit = inRange(r.events || [], v);
+      if (hit === null) unknown = true;
+      else if (hit) return true;
+    }
+  }
+  return unknown ? null : false;
+}
+
+/** The version to recommend instead of `name@version`: the lowest published version that no High, Critical or malware
+ *  advisory in `vulns` (the package's full OSV list) covers, across every range of every advisory. Kept in the requested
+ *  major where possible: the lowest safe version at or above the requested one, else the nearest older one in that
+ *  major; only then another major (the lowest newer one, else the nearest older one). Never a prerelease unless one
+ *  was asked for, never a deprecated version, never a version npm doesn't list.
+ *  Returns { kind: 'fix', version, tier } (tier: 'same' | 'older' | 'major' | 'older-major'), { kind: 'none' } when every
+ *  candidate is covered, or { kind: 'unknown', why } when an advisory's ranges can't be read for some candidate that
+ *  would otherwise have been chosen. */
+export function safeFix(name, version, vulns, versions) {
+  const req = parseVer(version);
+  if (!req) return { kind: 'unknown', why: 'version unreadable' };
+  const allowPre = req.pre.length > 0;
+  const bad = vulns.filter(isBad);
+  const cands = Object.entries(versions || {})
+    .filter(([v, m]) => !m?.deprecated && parseVer(v) && (allowPre || !parseVer(v).pre.length))
+    .map(([v]) => v).sort(cmpVer);
+  const tiers = { same: [], older: [], major: [], 'older-major': [] };
+  for (const v of cands) {
+    const p = parseVer(v), up = cmpVer(v, version) >= 0;
+    tiers[p.major === req.major ? (up ? 'same' : 'older') : (up ? 'major' : 'older-major')].push(v);
+  }
+  tiers.older.reverse(); tiers['older-major'].reverse(); // nearest first
+  for (const tier of ['same', 'older', 'major', 'older-major']) {
+    for (const v of tiers[tier]) {
+      const hits = bad.map((x) => affects(x, name, v));
+      if (hits.includes(true)) continue;
+      // A candidate that might be covered stops the search: a later one would skip past an unknown, not a clear.
+      if (hits.includes(null)) return { kind: 'unknown', why: 'advisory ranges unreadable' };
+      return { kind: 'fix', version: v, tier };
+    }
+  }
+  return { kind: 'none' };
+}
+
+/** Every OSV advisory for an npm package (at most 5 pages, all within `ms`), or null when OSV doesn't answer with a list. */
+async function osvAll(f, name, ms) {
+  const all = [];
+  const until = Date.now() + ms;
+  let token;
+  for (let i = 0; i < 5; i++) {
+    const r = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name, ecosystem: 'npm' }, ...(token ? { page_token: token } : {}) }) }, Math.max(1, until - Date.now()));
+    if (!r.body || typeof r.body !== 'object' || (r.body.vulns !== undefined && !Array.isArray(r.body.vulns))) return null;
+    all.push(...(r.body.vulns || []));
+    token = r.body.next_page_token;
+    if (!token) return all;
+  }
+  return null;
+}
+
+/** Looks up the full advisory list and npm's versions (reusing `meta` when it holds them), then `safeFix`. Either
+ *  lookup failing is { kind: 'unknown', why }: a fix is never guessed. `seen` (advisories already read) are added. */
+export async function findFix(name, version, { fetch: f = fetch, ms = 2500, meta, seen = [] } = {}) {
+  const [vulns, versions] = await Promise.all([
+    osvAll(f, name, ms).catch(() => null),
+    meta?.versions && typeof meta.versions === 'object' ? meta.versions
+      : getJson(f, `${NPM}/${enc(name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, ms)
+        .then((r) => (r.body?.versions && typeof r.body.versions === 'object' ? r.body.versions : null), () => null),
+  ]);
+  if (!vulns) return { kind: 'unknown', why: "OSV didn't answer" };
+  if (!versions) return { kind: 'unknown', why: "npm didn't answer" };
+  const ids = new Set(vulns.map((v) => v.id));
+  return safeFix(name, version, [...vulns, ...seen.filter((v) => !ids.has(v.id))], versions);
 }
 
 export function editDistance(a, b) {
@@ -408,18 +526,21 @@ export function editDistance(a, b) {
 /** Check one public package. Returns null when clean, or a block. A name npm doesn't show anonymously is handed to
  *  `notPublic(name)` first: 'skip' (a private package of the person's own) returns null and nothing more is asked;
  *  'ask' returns { kind: 'private' }; anything else is treated as a typo, which may search npm for the nearest name. */
-export async function checkPackage(spec, { fetch: f = fetch, ms = 2500, cache, notPublic } = {}) {
+export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cache, notPublic, deadline } = {}) {
+  // Each request gets `per` ms, cut to what's left before `deadline` (the guard's whole budget), so the hook always
+  // answers before its own timeout: a hook that's killed blocks nothing.
+  const t = () => (deadline ? Math.max(1, Math.min(per, deadline - Date.now())) : per);
   const cached = cache?.get(spec.name);
   if (cached === 'private') return null;
   const meta = cached === 'public' && spec.version && /^\d/.test(spec.version) ? { status: 200 }
-    : await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, ms);
+    : await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, t());
   if (meta.status === 404) {
     const np = notPublic?.(spec.name);
     // Never searched and never called a typo: a private scope's names stay between the person and npm.
     if (np === 'skip') { cache?.set(spec.name, 'private'); cache?.save(); return null; }
     if (np === 'ask') return { kind: 'private', name: spec.name };
     let suggestion;
-    const s = await getJson(f, `${NPM}/-/v1/search?text=${encodeURIComponent(spec.name)}&size=10`, {}, ms).catch(() => null);
+    const s = await getJson(f, `${NPM}/-/v1/search?text=${encodeURIComponent(spec.name)}&size=10`, {}, t()).catch(() => null);
     const cands = (s?.body?.objects || []).map((o) => o.package?.name).filter(Boolean);
     // Compare the whole name, the bare name and the scope, so a typo of a scoped package's
     // old unscoped name (react-native-async-storge) still finds it.
@@ -431,13 +552,15 @@ export async function checkPackage(spec, { fetch: f = fetch, ms = 2500, cache, n
   }
   if (cached !== 'public') { cache?.set(spec.name, 'public'); cache?.save(); }
   const version = spec.version && /^\d/.test(spec.version) ? spec.version : meta.body?.['dist-tags']?.latest;
-  const osv = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: spec.name, ecosystem: 'npm' }, ...(version ? { version } : {}) }) }, ms);
+  const osv = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: spec.name, ecosystem: 'npm' }, ...(version ? { version } : {}) }) }, t());
   // OSV answers {} when a version has no advisories; anything else without a vulns list is unknown, never clear.
   if (!osv.body || typeof osv.body !== 'object' || (osv.body.vulns !== undefined && !Array.isArray(osv.body.vulns))) throw new Error('advisories unreadable');
-  const { mal, high } = classify(osv.body.vulns || [], version);
+  const { mal, high } = classify(osv.body.vulns || []);
   if (mal.length) return { kind: 'malware', name: spec.name, id: mal[0].id };
-  if (high.length) return { kind: 'cve', name: spec.name, version, ...high[0] };
-  return null;
+  if (!high.length) return null;
+  // Blocked: what to run instead is checked against every advisory the package has, not just the one that matched.
+  const fix = await findFix(spec.name, version, { fetch: f, ms: t(), meta: meta.body, seen: osv.body.vulns });
+  return { kind: 'cve', name: spec.name, version, ...high[0], fix };
 }
 
 // ---------- hook outputs ----------
@@ -466,10 +589,12 @@ export async function guard(input, opts = {}) {
     return scope && conf.npmAuth ? 'ask' : undefined;
   };
   let current = pub[0]?.name;
+  // The whole check fits in 8 s, inside the hook's 10 s timeout with room for node to start; past it, the person is asked.
+  const deadline = Date.now() + (opts.budgetMs ?? 8000);
   try {
     for (const spec of pub) {
       current = spec.name;
-      const r = await checkPackage(spec, { ...opts, cache, notPublic });
+      const r = await checkPackage(spec, { ...opts, cache, notPublic, deadline });
       if (!r) continue;
       if (r.kind === 'private') {
         return {
@@ -490,8 +615,31 @@ export async function guard(input, opts = {}) {
         why = 'known malicious package; nothing was installed';
       } else {
         head = `${r.name}@${r.version} has a ${r.sev === 'CRITICAL' ? 'Critical' : 'High'} ${r.id}`;
-        fixCmd = command.replace(new RegExp(`${r.name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(@\\S+)?`), `${r.name}@${r.fixed}`);
-        why = `fixed in ${r.fixed}; nothing was installed`;
+        const major = `${parseVer(r.version)?.major ?? '?'}.x`;
+        if (r.fix.kind === 'none') {
+          // Nothing to run instead, so not a block (plan: blocks name the safe version); the person decides.
+          return {
+            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
+              `${pad('No fix')}${head}`,
+              `${pad('Why')}every ${r.name} version has a High or Critical advisory`,
+              `${pad('Allow')}only if you accept that risk; nothing was installed`,
+            ].join('\n') },
+            systemMessage: `Kleronic: no version of ${r.name} is clear of High and Critical advisories`,
+          };
+        }
+        if (r.fix.kind === 'fix') {
+          fixCmd = command.replace(new RegExp(`${r.name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(@\\S+)?`), `${r.name}@${r.fix.version}`);
+          why = `${{
+            same: `lowest ${major} with no High or Critical advisory`,
+            older: `nearest safe ${major} (none at or above ${r.version})`,
+            major: `no safe ${major}; lowest safe version overall`,
+            'older-major': `no safe ${major} or newer; nearest safe version`,
+          }[r.fix.tier]}; nothing was installed`;
+        } else {
+          // The requested version is known to be affected; which version is safe isn't. No version is guessed: any
+          // version the agent tries next goes through this check again.
+          why = `no safe version checked: ${r.fix.why}; nothing was installed`;
+        }
       }
       bumpState(opts.stateDir, (st) => { st.blocks = (st.blocks || 0) + 1; });
       const reason = [`${pad('Blocked')}${head}`, ...(fixCmd ? [`${pad('Run')}${fixCmd}`] : []), `${pad('Why')}${why}`].join('\n');
@@ -595,11 +743,12 @@ export async function sessionCard(input, opts = {}) {
       // Details six at a time across packages (one at a time made a slow OSV the card's whole budget).
       const jobs = read.flatMap(([, vids], d) => vids.slice(0, CARD_MAX_VULNS).map((id) => ({ d, id })));
       const got = await pool(jobs, 6, ({ id }) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, left(ms)).then((v) => (v.body && typeof v.body === 'object' ? v.body : null), () => null));
+      const found = [];
       const verdict = (dep, vids, vulns) => {
-        const { high } = classify(vulns, dep.version);
+        const { high } = classify(vulns);
         // A MAL- id is malware from the batch answer alone, details or not.
-        if (vids.some((id) => id.startsWith('MAL-'))) fix.push(`${dep.name} ${dep.version} is flagged as malware; remove it`);
-        else if (high[0]) fix.push(`${dep.name} ${dep.version} has a ${high[0].sev === 'CRITICAL' ? 'Critical' : 'High'} CVE; agent can run: npm i ${dep.name}@${high[0].fixed}`);
+        if (vids.some((id) => id.startsWith('MAL-'))) found.push({ dep });
+        else if (high[0]) found.push({ dep, high: high[0], vulns });
         else return vulns.length >= vids.length;
         return true;
       };
@@ -610,6 +759,16 @@ export async function sessionCard(input, opts = {}) {
         const q = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: dep.name, ecosystem: 'npm' }, version: dep.version }) }, left(ms)).catch(() => null);
         const vulns = q?.body && typeof q.body === 'object' && (q.body.vulns === undefined || Array.isArray(q.body.vulns)) ? q.body.vulns || [] : null;
         if (!vulns || !verdict(dep, vids, vulns)) unchecked.push(dep.name);
+      });
+      // The command to run is checked against every advisory the package has (12 Dec: the first advisory's fixed
+      // version, axios 1.16.0, had a High of its own). No answer in the budget: the line says so, with no version.
+      found.sort((a, b) => pub.indexOf(a.dep) - pub.indexOf(b.dep));
+      const fixes = await pool(found, 6, (x) => (x.high ? findFix(x.dep.name, x.dep.version, { fetch: f, ms: left(ms), seen: x.vulns }) : null));
+      found.forEach(({ dep, high }, i) => {
+        if (!high) return fix.push(`${dep.name} ${dep.version} is flagged as malware; remove it`);
+        const r = fixes[i], has = `${dep.name} ${dep.version} has a ${high.sev === 'CRITICAL' ? 'Critical' : 'High'} CVE`;
+        fix.push(r.kind === 'fix' ? `${has}; agent can run: npm i ${dep.name}@${r.version}${{ same: '', older: ' (older)', major: ' (new major)', 'older-major': ' (older major)' }[r.tier]}`
+          : r.kind === 'none' ? `${has}; no safe version on npm` : `${has}; safe version unchecked`);
       });
       checked = true;
     }
