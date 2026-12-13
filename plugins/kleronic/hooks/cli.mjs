@@ -73,6 +73,7 @@ async function login(io) {
     `${pad('Code')}${user_code}`,
     `${pad('Open')}${verification_uri}${opened ? '  (opened in your browser)' : ''}`,
     `${pad('Reads')}your GitHub ID and public repo IDs, once; kept only as keyed pseudonyms.`,
+    `${pad('')}Then up to 5 of your public repos' dependency history and release tags, for your release ledger (only you see it).`,
     `${pad('')}The GitHub token is dropped after that read. Nothing is written to GitHub.`,
     `${pad('Waiting')}for you to approve on GitHub...`,
   ].join('\n'));
