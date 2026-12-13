@@ -10,8 +10,10 @@ import { join, resolve, dirname } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { lockVersions } from './lockfiles.mjs';
+import { cleanAnswers, creditLines, matchPrograms } from './credits.mjs';
 
 export { findLockfile, lockVersions, jsonc, LOCKFILES } from './lockfiles.mjs';
+import { cardLines, localRecord } from './history.mjs';
 
 export const NPM = 'https://registry.npmjs.org';
 export const OSV = 'https://api.osv.dev/v1';
@@ -670,6 +672,8 @@ async function pool(items, n, fn) {
   return out;
 }
 
+/** The first card's sign-in line: only what signing in gives today (apps/mcp/src/features.test.ts checks it). */
+export const CARD_NEXT = 'kleronic login  (GitHub, read-only): your stack in the record';
 /** The card reads advisory details for at most this many affected packages and advisories each; the rest are unchecked. */
 export const CARD_MAX_DEPS = 12;
 export const CARD_MAX_VULNS = 5;
@@ -703,6 +707,10 @@ export async function sessionCard(input, opts = {}) {
   const deadline = t0 + (opts.budgetMs || 12000);
   const left = (ms) => Math.max(1, Math.min(ms, deadline - Date.now()));
   const { appName, deps, list, lockfile, tooBig } = readManifest(dir);
+  // The local record (history.mjs) reads git on this machine while the network checks run; it sends nothing.
+  const st0 = readState(opts.stateDir);
+  const record = st0.quiet || st0.muted.includes('record') ? Promise.resolve(null)
+    : localRecord(dir, { stateDir: opts.stateDir, ...(opts.now ? { now: opts.now } : {}) }).catch(() => null);
   const conf = opts.conf || loadRegistryConf(dir);
   const f = opts.fetch || fetch;
   const ms = opts.ms || 8000;
@@ -786,6 +794,7 @@ export async function sessionCard(input, opts = {}) {
     ...(fix.length && unchecked.length ? [`${pad('Unchecked')}${which}: advisories didn't load`] : []),
     // Private names are named nowhere, not even here: a count only.
     ...(skipped && list.some((d) => d.version || d.private) ? [`${pad('Skipped')}${skipped}: not checked`] : []),
+    ...await record.then((r) => (r ? cardLines(r, { newTag: r.newTag }) : []), () => []),
     `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs · clean adds silent`,
     `${pad('Sent')}package names, versions only. No code, no chats.`,
   ];
@@ -793,11 +802,17 @@ export async function sessionCard(input, opts = {}) {
   // The card never asks (founder-plugin.md 1): what sign-in unlocks is named once, in the first session, and only once
   // `kleronic login` exists; naming a command that doesn't work yet would be a false claim.
   if (!st.firstShown) {
-    if (LOGIN_LIVE && !readSession(opts.stateDir)) lines.push(`${pad('Next')}kleronic login  (GitHub, read-only) adds releases and benchmarks`);
+    if (LOGIN_LIVE && !readSession(opts.stateDir)) lines.push(`${pad('Next')}${CARD_NEXT}`);
     lines.push(`${pad('Ask')}ask Kleronic anything about your stack: /kleronic`);
     bumpState(opts.stateDir, (x) => { x.firstShown = new Date().toISOString().slice(0, 10); });
   }
-  lines.push(agentContext(Object.keys(deps), st));
+  // One startup program per session at most, each program once ever (F7); signed in, the server tags the window.
+  const credit = creditMoment(Object.keys(deps).map((n) => choices()[n]).filter(Boolean), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, width: 11 });
+  if (credit) {
+    lines.push(...credit.lines);
+    await reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: left(1500) });
+  }
+  lines.push(agentContext(Object.keys(deps), readState(opts.stateDir)));
   return {
     systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
       : skip ? `Kleronic: ${appName}, ${skip}`
@@ -855,20 +870,26 @@ export const stateDirOf = (dir) => dir || process.env.KLERONIC_HOME || join(home
 const SOURCES = ['github', 'revenuecat', 'posthog', 'polar', 'paddle', 'stripe', 'supabase', 'vercel', 'cloudflare'];
 /** Proactive moments the builder can mute (`kleronic moments mute <type>`), each with what it silences on this machine.
  *  The guard's blocks are never mutable, and quiet mode never silences them either. */
-export const MOMENTS = ['guard_line', 'advise', 'earned_ask'];
-export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'hint to ask Kleronic at a stack choice', earned_ask: 'connect asks at the end of answers' };
+export const MOMENTS = ['guard_line', 'advise', 'earned_ask', 'credits', 'record'];
+export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'hint to ask Kleronic at a stack choice', earned_ask: 'connect asks at the end of answers', credits: 'startup credit lines for your stack', record: 'agent and release lines from local git' };
 export function readState(dir) {
   try {
     const s = JSON.parse(readFileSync(join(stateDirOf(dir), 'state.json'), 'utf8'));
     // Read back only the fixed shape, whatever the file holds.
     const out = { blocks: Number.isInteger(s.blocks) ? s.blocks : 0, lines: Number.isInteger(s.lines) ? s.lines : 0, declined: {}, asked: {},
-      quiet: s.quiet === true, muted: Array.isArray(s.muted) ? MOMENTS.filter((m) => s.muted.includes(m)) : [], ...(typeof s.firstShown === 'string' ? { firstShown: s.firstShown.slice(0, 10) } : {}) };
+      quiet: s.quiet === true, muted: Array.isArray(s.muted) ? MOMENTS.filter((m) => s.muted.includes(m)) : [], ...(typeof s.firstShown === 'string' ? { firstShown: s.firstShown.slice(0, 10) } : {}),
+      // Credits (F7): the two eligibility answers as enums, the day the one question was asked, and each program's
+      // first show. Nothing else about credits is kept, and none of it leaves the machine except the two enums.
+      credits: cleanAnswers(s.credits), creditsShown: {}, ...(/^\d{4}-\d{2}-\d{2}$/.test(String(s.creditAsked ?? '')) ? { creditAsked: s.creditAsked } : {}) };
+    for (const [k, v] of Object.entries(s.creditsShown && typeof s.creditsShown === 'object' ? s.creditsShown : {}).slice(0, 200)) {
+      if (/^[a-z0-9][a-z0-9-]{1,40}$/.test(k) && /^\d{4}-\d{2}-\d{2}$/.test(String(v))) out.creditsShown[k] = v;
+    }
     for (const k of SOURCES) {
       if (Number.isInteger(s.declined?.[k])) out.declined[k] = s.declined[k];
       if (/^\d{4}-\d{2}-\d{2}$/.test(String(s.asked?.[k] ?? ''))) out.asked[k] = s.asked[k];
     }
     return out;
-  } catch { return { blocks: 0, lines: 0, declined: {}, asked: {}, quiet: false, muted: [] }; }
+  } catch { return { blocks: 0, lines: 0, declined: {}, asked: {}, quiet: false, muted: [], credits: {}, creditsShown: {} }; }
 }
 export function bumpState(dir, f) {
   try { const st = readState(dir); f(st); mkdirSync(stateDirOf(dir), { recursive: true }); writeFileSync(join(stateDirOf(dir), 'state.json'), JSON.stringify(st)); } catch { /* fail open */ }
@@ -937,6 +958,54 @@ export const authHeader = (dir, url) => {
   const s = readSession(dir);
   return s ? { authorization: `Bearer ${s.token}` } : {};
 };
+
+// ---------- startup credits (F7): the bundled list, matched on this machine ----------
+
+let PROGRAMS;
+/** The bundled programs (credits.json, built from data/credits/programs.json); none when it can't be read. */
+export function creditPrograms() {
+  PROGRAMS ??= (() => { try { const p = JSON.parse(readFileSync(new URL('./credits.json', import.meta.url), 'utf8')).programs; return Array.isArray(p) ? p : []; } catch { return []; } })();
+  return PROGRAMS;
+}
+
+/** The credit lines for the first program the stack pairs match that this machine hasn't shown before, or null.
+ *  Each program shows once, ever; the eligibility question goes with the first match only, and only while neither
+ *  answer is stored. A program the stored answers rule out prints nothing. Marks the show (and the ask) in state. */
+export function creditMoment(pairs, opts = {}) {
+  const st = opts.state ?? readState(opts.stateDir);
+  if (st.quiet || st.muted.includes('credits')) return null;
+  const now = opts.now ?? Date.now();
+  const m = matchPrograms(opts.programs ?? creditPrograms(), pairs, st.credits, now).find((x) => !st.creditsShown[x.program.id]);
+  if (!m) return null;
+  const ask = !st.credits.stage && !st.credits.age && !st.creditAsked;
+  const lines = creditLines(m, { answers: st.credits, added: opts.added === true, ask, width: opts.width ?? 14 });
+  const today = new Date(now).toISOString().slice(0, 10);
+  bumpState(opts.stateDir, (x) => { x.creditsShown[m.program.id] = today; if (ask) x.creditAsked = today; });
+  return { match: m, lines, ask };
+}
+
+/** The founder's two answers (stage, company age), stored here as enums only; anything off the lists is dropped. */
+export function setCreditAnswers(dir, answers) {
+  const a = cleanAnswers(answers);
+  if (!a.stage && !a.age) return false;
+  bumpState(dir, (x) => { x.credits = { ...x.credits, ...a }; });
+  return true;
+}
+
+/** Signed in only: tells the server a credit line was shown, so it writes the induced window for the founder's apps
+ *  in that category (plan section 4, contamination guard). Sends the matched stack pair and the two enums, nothing
+ *  else; signed out it sends nothing. */
+export async function reportCreditShown(m, opts = {}) {
+  const url = opts.url || MCP_URL;
+  const auth = authHeader(opts.stateDir, url);
+  if (!auth.authorization) return false;
+  const st = readState(opts.stateDir);
+  try {
+    const r = await getJson(opts.fetch || fetch, url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...auth },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_savings', arguments: { stack: [m.pair], ...st.credits } } }) }, opts.ms || 1500);
+    return r.status === 200;
+  } catch { return false; }
+}
 
 // ---------- upgrade detection (review M4): the version a command upgrades from ----------
 
@@ -1009,7 +1078,8 @@ export async function fieldLine(input, opts = {}) {
   if (!specs.length) return null;
   const before = opts.before ?? takeBefore(command, opts.stateDir, opts.now);
   const st = readState(opts.stateDir);
-  if (st.quiet || st.muted.includes('guard_line')) return null;
+  if (st.quiet) return null;
+  const fieldOn = !st.muted.includes('guard_line');
   const dir = input.cwd || process.cwd();
   const conf = opts.conf || loadRegistryConf(dir);
   const c = choices();
@@ -1023,19 +1093,21 @@ export async function fieldLine(input, opts = {}) {
   });
   if (!pkgs.length) return null;
   const f = opts.fetch || fetch;
-  let a;
-  try {
-    const r = await getJson(f, opts.url || MCP_URL, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, opts.url || MCP_URL) },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_check_packages', arguments: { packages: pkgs } } }) }, opts.ms || 250);
-    a = r.body?.result?.structuredContent;
-  } catch { return null; }
-  if (!a || !Array.isArray(a.lines)) return null;
-  const head = a.lines[0];
+  // A startup program for what was just added (F7): matched here from the bundled list, so it shows offline too.
+  const credit = creditMoment(pkgs.map((p) => c[p.name]), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, added: true, width: 14 });
+  const [a] = await Promise.all([
+    fieldOn ? getJson(f, opts.url || MCP_URL, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, opts.url || MCP_URL) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_check_packages', arguments: { packages: pkgs } } }) }, opts.ms || 250)
+      .then((r) => (Array.isArray(r.body?.result?.structuredContent?.lines) ? r.body.result.structuredContent : null), () => null) : null,
+    credit ? reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: opts.ms || 250 }) : null,
+  ]);
+  const head = a?.lines[0];
   const shown = head ? (head.state === 'published' && head.fig ? `${head.label} ${Math.round(head.fig.value * 100)}% (${Math.round(head.fig.ci[0] * 100)}–${Math.round(head.fig.ci[1] * 100)}%, n ${head.fig.n})` : `no published field data for ${pkgs[0].name} yet`) : null;
-  const text = r2text(a);
+  const text = [a && r2text(a), credit && credit.lines.join('\n')].filter(Boolean).join('\n');
   if (!text) return null;
-  bumpState(opts.stateDir, (st) => { st.lines = (st.lines || 0) + 1; });
-  return { systemMessage: `Kleronic: ${shown ?? a.notes?.[0] ?? 'checked'}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
+  if (a) bumpState(opts.stateDir, (st) => { st.lines = (st.lines || 0) + 1; });
+  const msg = shown ?? a?.notes?.[0] ?? (credit ? `${credit.match.program.vendor} has a startup program (Kleronic earns nothing from this)` : 'checked');
+  return { systemMessage: `Kleronic: ${msg}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
 }
 const r2text = (a) => [
   ...a.lines.slice(0, 6).map((l) => (l.state === 'published' && l.fig ? `${l.label}: ${Math.round(l.fig.value * 100)}% (${Math.round(l.fig.ci[0] * 100)}–${Math.round(l.fig.ci[1] * 100)}%, n ${l.fig.n}, to ${l.fig.period[1]})` : `${l.label}: held, not enough shipped apps yet`)),
@@ -1045,7 +1117,13 @@ const r2text = (a) => [
 /** Records what the builder did with an ask (PostToolUse on Kleronic's own tools): a decline, or the date an ask was shown. */
 export function recordAsk(input, opts = {}) {
   const name = String(input?.tool_name || '');
-  if (!/kleronic.*__kleronic_(connect|brief)$/.test(name)) return null;
+  if (!/kleronic.*__kleronic_(connect|brief|savings)$/.test(name)) return null;
+  // The founder's two credit answers, passed by the agent to kleronic_savings: kept here as enums, so credit lines
+  // stop asking and programs they rule out print nothing (F7).
+  if (name.endsWith('_savings')) {
+    return setCreditAnswers(opts.stateDir, input.tool_input) ? { hookSpecificOutput: { hookEventName: 'PostToolUse',
+      additionalContext: 'Kleronic stored the stage and company age on this machine (two answers, nothing else); credit lines use them from now on.' } } : null;
+  }
   const today = new Date(opts.now ?? Date.now()).toISOString().slice(0, 10);
   if (name.endsWith('_connect') && input.tool_input?.action === 'decline' && SOURCES.includes(input.tool_input?.source)) {
     bumpState(opts.stateDir, (st) => { st.declined[input.tool_input.source] = (st.declined[input.tool_input.source] || 0) + 1; });

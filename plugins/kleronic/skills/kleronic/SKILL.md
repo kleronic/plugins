@@ -1,6 +1,6 @@
 ---
 name: kleronic
-description: Ask Kleronic, the field record of AI-built software, what shipped apps like this one picked, kept and replaced. Use before choosing or replacing a library, provider, model or host (auth, database, payments, email, analytics, AI SDK, hosting, jobs, storage, search, monitoring and the rest), before suggesting a package, when the builder types /kleronic or "ask Kleronic", and when they ask what apps like theirs do or about releases, standing, agent fit, revenue or cost.
+description: Ask Kleronic, the field record of AI-built software, what shipped apps like this one picked, kept and replaced. Use before choosing or replacing a library, provider, model or host (auth, database, payments, email, analytics, AI SDK, hosting, jobs, storage, search, monitoring and the rest), before suggesting a package, when the builder types /kleronic or "ask Kleronic", and when they ask what apps like theirs picked and kept, or about their own app.
 ---
 
 # Kleronic
@@ -11,7 +11,7 @@ Kleronic knows what happened to apps like this one after their agents chose a to
 
 - **A stack choice is about to be made or changed** (yours or the builder's): call `kleronic_advise` with the taxonomy category and the stack from the `Kleronic context` line the session card gave you. Do this before you recommend, not after you've installed.
 - **You're about to suggest or add a public registry package** and no guard line came back for it (clients without hooks, or before you run the install): `kleronic_check_packages`. Never for private or internal packages.
-- **The builder types /kleronic or "ask Kleronic ..."**, or asks about their releases, standing, agent fit, revenue or cost: `kleronic_brief` with the matching `question`.
+- **The builder types /kleronic or "ask Kleronic ..."**, or asks about their own app: `kleronic_brief` with the matching `question`. Today it gives the app's stack in the record; releases, standing, agent fit, revenue and AI cost are coming, and it says so. Pass that on as said; never answer those in Kleronic's name.
 - **Not** for code style, logic bugs, UI copy, refactors, or anything a field record of shipped apps can't speak to. Not twice for the same choice in one session.
 
 Before each call, tell the builder in one short line: **Asking Kleronic...**

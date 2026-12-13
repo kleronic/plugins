@@ -1,0 +1,64 @@
+{
+  "about": "Agent signature rules, read by packages/attribution (the history read) and, as a byte-identical copy, by apps/plugin/hooks/history.mjs (the local record). Regexes are JavaScript sources, matched case-insensitively. The first matching coAuthor rule wins for each trailer.",
+  "trailerLine": "^\\s*([A-Za-z][A-Za-z0-9-]{1,40}):\\s*(.+?)\\s*$",
+  "coAuthor": [
+    { "re": "noreply@anthropic\\.com", "agent": "claude_code", "model": true },
+    { "re": "cursoragent@cursor\\.com", "agent": "cursor" },
+    { "re": "noreply@openai\\.com", "agent": "codex", "model": true },
+    { "re": "aider@aider\\.chat", "agent": "aider", "model": true },
+    { "re": "copilot-swe-agent", "and": "noreply\\.github\\.com|copilot@github\\.com", "agent": "copilot" },
+    { "re": "copilot", "and": "noreply\\.github\\.com|copilot@github\\.com", "copilotIde": true },
+    { "re": "devin-ai-integration", "agent": "devin" }
+  ],
+  "trailerKeys": [
+    { "key": "claude-session", "agent": "claude_code" },
+    { "key": "replit-commit-author", "re": "agent", "agent": "replit" }
+  ],
+  "author": [
+    { "email": "aider@aider.chat", "nameRe": "\\(aider\\)\\s*$", "agent": "aider", "model": true },
+    { "email": "noreply@anthropic.com", "agent": "claude_code", "model": true },
+    { "email": "cursoragent@cursor.com", "agent": "cursor" }
+  ],
+  "botEmail": "^\\d+\\+([a-z0-9-]+\\[bot\\])@users\\.noreply\\.github\\.com$",
+  "bots": {
+    "copilot-swe-agent[bot]": "copilot",
+    "lovable-dev[bot]": "lovable",
+    "gpt-engineer-app[bot]": "lovable",
+    "devin-ai-integration[bot]": "devin",
+    "google-labs-jules[bot]": "jules",
+    "v0[bot]": "v0",
+    "dependabot[bot]": "dependabot",
+    "renovate[bot]": "renovate",
+    "claude[bot]": "claude_code",
+    "chatgpt-codex-connector[bot]": "codex",
+    "cursor[bot]": "cursor"
+  },
+  "branches": {
+    "claude/": "claude_code",
+    "codex/": "codex",
+    "cursor/": "cursor",
+    "copilot/": "copilot",
+    "devin/": "devin",
+    "v0/": "v0"
+  },
+  "builders": ["lovable", "replit", "v0"],
+  "notAgents": ["dependabot", "renovate"],
+  "rank": { "trailer": 0, "bot": 1, "branch": 2, "none": 3 },
+  "revert": "This reverts commit ([0-9a-f]{7,40})",
+  "labels": {
+    "claude_code": "Claude Code",
+    "cursor": "Cursor",
+    "codex": "Codex",
+    "copilot": "Copilot",
+    "aider": "Aider",
+    "devin": "Devin",
+    "jules": "Jules",
+    "lovable": "Lovable",
+    "replit": "Replit",
+    "v0": "v0",
+    "dependabot": "Dependabot",
+    "renovate": "Renovate",
+    "other": "other agent",
+    "unsigned": "no visible agent"
+  }
+}

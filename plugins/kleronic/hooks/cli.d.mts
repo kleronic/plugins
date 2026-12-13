@@ -1,5 +1,6 @@
 // Types for cli.mjs (the `kleronic` command).
 export const UNINSTALL: string;
+export const HELP: string;
 export function originOf(mcpUrl: string): string;
 export function stackOf(cwd: string): string[];
 export function openBrowser(url: string, env?: Record<string, string | undefined>, platform?: string): boolean;

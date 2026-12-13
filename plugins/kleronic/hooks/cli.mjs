@@ -7,7 +7,9 @@
 import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { authHeader, bumpState, sessionAllowed, choices, clearSession, endpointUrl, MOMENT_WHAT, MOMENTS, readSession, readState, stateDirOf, writeSession } from './lib.mjs';
+import { fitScreen, readRecord, releasesScreen } from './history.mjs';
+import { authHeader, bumpState, sessionAllowed, choices, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
+import { AGE_LABEL, AGES, EARNS_NOTHING, matchPrograms, savingsNote, STAGE_LABEL, STAGES } from './credits.mjs';
 
 const pad = (l) => l.padEnd(11);
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -171,25 +173,63 @@ async function del(io, args) {
     else { io.out(`${pad('Kleronic')}couldn't reach Kleronic, so nothing was deleted. Run it again in a minute.`); return 1; }
   }
   const dir = stateDirOf(io.home);
-  for (const f of ['session.json', 'state.json', 'pending.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
   io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone. Public repos stay measured as public software, keyed, like any other.`,
     `${pad('Plugin')}still installed; \`kleronic uninstall\` shows how to remove it.`].join('\n'));
   return 0;
 }
 
+/** Startup credits for the app in cwd, from the bundled list on this machine (nothing is sent). `--stage` and `--age`
+ *  store the founder's two answers as enums; `applied <id>` and `received <id>` record the outcome on the founder's
+ *  timeline when signed in (kleronic_rate), the only part that leaves the machine. */
+async function credits(io, args) {
+  const flag = (k) => { const i = args.indexOf(`--${k}`); return i >= 0 ? args[i + 1] : undefined; };
+  const stage = flag('stage'), age = flag('age');
+  if (stage !== undefined || age !== undefined) {
+    if ((stage !== undefined && !STAGES.includes(stage)) || (age !== undefined && !AGES.includes(age))) {
+      io.out(`usage: kleronic credits --stage <${STAGES.join('|')}> --age <${AGES.join('|')}>`); return 1;
+    }
+    setCreditAnswers(io.home, { stage, age });
+  }
+  const [verb, id] = args;
+  if (verb === 'applied' || verb === 'received') {
+    if (!creditPrograms().some((p) => p.id === id)) { io.out(`usage: kleronic credits ${verb} <program id from \`kleronic credits\`>`); return 1; }
+    const h = authHeader(io.home, io.url);
+    if (!h.authorization) { io.out(`${pad('Credits')}noted. Sign in (\`kleronic login\`) to keep a running total of credits found on kleronic.com/me.`); return 0; }
+    const t = await tool(io, 'kleronic_rate', { moment: verb === 'applied' ? 'credit_applied' : 'credit_received' }, h);
+    io.out(t ? `${pad('Credits')}recorded: ${verb} for ${id}.` : `${pad('Credits')}couldn't reach Kleronic; run it again in a minute.`);
+    return t ? 0 : 1;
+  }
+  const st = readState(io.home);
+  const found = matchPrograms(creditPrograms(), stackOf(io.cwd), st.credits, io.now());
+  const said = Boolean(st.credits.stage || st.credits.age);
+  const mine = [STAGE_LABEL[st.credits.stage], AGE_LABEL[st.credits.age]].filter(Boolean).join(', ');
+  const head = `${pad('Answers')}${mine || 'none stored: kleronic credits --stage <stage> --age <age>'}`;
+  if (!found.length) { io.out([`${pad('Credits')}no official startup program on Kleronic's list matches this app's stack${said ? ' and your answers' : ''}.`, head].join('\n')); return 0; }
+  io.out([...found.slice(0, 6).map((m, i) => `${pad(i ? '' : 'Credits')}${m.program.id}: ${savingsNote(m).replace(` ${EARNS_NOTHING}`, '')}`), head, EARNS_NOTHING].join('\n'));
+  return 0;
+}
+
+/** `kleronic fit` and `kleronic releases`: the local record (history.mjs), read from git in this folder; nothing is sent. */
+async function fitCmd(io) { io.out(fitScreen(await readRecord(io.cwd, { now: io.now() }))); return 0; }
+async function releasesCmd(io) { io.out(releasesScreen(await readRecord(io.cwd, { now: io.now() }))); return 0; }
+
 function uninstall(io) {
   io.out([`${pad('Remove')}${UNINSTALL}`, `${pad('First')}kleronic delete  (removes what Kleronic holds for you; uninstalling alone doesn't)`].join('\n'));
   return 0;
 }
 
-const HELP = `kleronic: Kleronic in your coding agent
-  login              sign in with GitHub (read-only) for releases and benchmarks
+export const HELP = `kleronic: Kleronic in your coding agent
+  login              sign in with GitHub (read-only): your stack in the record
   logout             sign out
   status             sign-in, quiet mode and moments
   quiet on|off       only the guard speaks
   moments            list moments; mute or restore one
   sources            sources detected for this app and what each unlocks
+  credits            official startup credits for this app's stack
+  fit                your repo's agents and how their changes held up (local git)
+  releases           each tag's agents and package changes (local git)
   delete             delete everything Kleronic holds for you
   uninstall          how to remove the plugin`;
 
@@ -221,6 +261,9 @@ export async function main(argv, over = {}) {
     case 'quiet': return quiet(io, rest);
     case 'moments': return moments(io, rest);
     case 'sources': return sources(io);
+    case 'credits': return credits(io, rest);
+    case 'fit': return fitCmd(io);
+    case 'releases': return releasesCmd(io);
     case 'delete': return del(io, rest);
     case 'uninstall': return uninstall(io);
     case undefined: case 'help': case '--help': case '-h': io.out(HELP); return 0;
