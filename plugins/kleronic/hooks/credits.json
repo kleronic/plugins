@@ -1,4 +1,148 @@
 {
  "source": "data/credits/programs.json",
- "programs": []
+ "programs": [
+  {
+   "id": "aws-activate",
+   "vendor": "AWS",
+   "program": "AWS Activate",
+   "stack_match": [
+    "aws"
+   ],
+   "official_url": "https://aws.amazon.com/startups/credits",
+   "last_checked_on": "2026-12-13",
+   "listed": "AWS Activate credits: up to $5,000 USD for self-funded startups (Founders), up to $200,000 USD through an Activate Provider (Portfolio)",
+   "amount_text": "Up to $5,000 USD (Founders, starting at $1,000); up to $200,000 USD (Portfolio); $200,000+ USD (AI, invite-only)",
+   "amount_usd_max": 200000,
+   "eligibility": {
+    "stages": [
+     "bootstrapped",
+     "pre_seed",
+     "seed",
+     "series_a"
+    ],
+    "ages": [
+     "under_2y",
+     "2_5y",
+     "5_10y"
+    ]
+   },
+   "via": "direct",
+   "pays_kleronic": false,
+   "status": "active"
+  },
+  {
+   "id": "google-cloud-startups",
+   "vendor": "Google Cloud",
+   "program": "Google for Startups Cloud Program",
+   "stack_match": [
+    "google-cloud",
+    "firebase",
+    "ai-sdk:google"
+   ],
+   "official_url": "https://cloud.google.com/startup",
+   "last_checked_on": "2026-12-15",
+   "listed": "Google for Startups Cloud Program: up to $350,000 in Cloud credits over two years (Scale AI); the Start ($2k) tier for pre-funded startups",
+   "amount_text": "Start tier $2k; funded tiers (Scale, Scale AI) $200K to $350K over two years",
+   "amount_usd_max": 350000,
+   "eligibility": {
+    "stages": [
+     "bootstrapped",
+     "pre_seed",
+     "seed",
+     "series_a"
+    ],
+    "ages": [
+     "under_2y",
+     "2_5y"
+    ]
+   },
+   "via": "direct",
+   "pays_kleronic": false,
+   "status": "active"
+  },
+  {
+   "id": "cloudflare-startups",
+   "vendor": "Cloudflare",
+   "program": "Cloudflare for Startups",
+   "stack_match": [
+    "cloudflare"
+   ],
+   "official_url": "https://www.cloudflare.com/hatch",
+   "last_checked_on": "2026-12-13",
+   "listed": "Cloudflare credits in three tiers: $10k (Tier 3), $100k (Tier 2) and up to $350,000 (Tier 1, through an affiliated partner)",
+   "amount_text": "Tier 3 $10k; Tier 2 $100k; Tier 1 up to $350,000",
+   "amount_usd_max": 350000,
+   "eligibility": {
+    "ages": [
+     "under_2y",
+     "2_5y",
+     "5_10y"
+    ]
+   },
+   "via": "direct",
+   "pays_kleronic": false,
+   "status": "active"
+  },
+  {
+   "id": "neon-startups",
+   "vendor": "Neon",
+   "program": "Neon Credits for Startups",
+   "stack_match": [
+    "neon"
+   ],
+   "official_url": "https://neon.com/startups",
+   "last_checked_on": "2026-12-13",
+   "listed": "up to $1,000 in Neon credits for self-funded startups; up to $200K in Neon and Databricks credits for venture-backed ones",
+   "amount_text": "up to $1,000 Neon credits (self-funded, under $1M raised); up to $200K in Neon and Databricks credits (venture-backed, $1M+ raised or a recognised accelerator)",
+   "amount_usd_max": 200000,
+   "eligibility": {},
+   "via": "direct",
+   "pays_kleronic": false,
+   "status": "active"
+  },
+  {
+   "id": "mongodb-startups",
+   "vendor": "MongoDB",
+   "program": "MongoDB for Startups",
+   "stack_match": [
+    "mongodb"
+   ],
+   "official_url": "https://mongodb.com/startups",
+   "last_checked_on": "2026-12-13",
+   "listed": "up to $15,000 in MongoDB Atlas credits, depending on stage and investment partner",
+   "amount_text": "up to $15,000 in MongoDB Atlas credits",
+   "amount_usd_max": 15000,
+   "eligibility": {
+    "ages": [
+     "under_2y",
+     "2_5y",
+     "5_10y"
+    ]
+   },
+   "via": "direct",
+   "pays_kleronic": false,
+   "status": "active"
+  },
+  {
+   "id": "posthog-startups",
+   "vendor": "PostHog",
+   "program": "PostHog for Startups",
+   "stack_match": [
+    "posthog"
+   ],
+   "official_url": "https://posthog.com/startups",
+   "last_checked_on": "2026-12-13",
+   "listed": "$50,000 in PostHog credits for 12 months plus $12,000 in partner perks",
+   "amount_text": "$50,000 in PostHog credits for 12 months plus $12,000 in partner perks",
+   "amount_usd_max": 50000,
+   "eligibility": {
+    "ages": [
+     "under_2y"
+    ]
+   },
+   "via": "direct",
+   "pays_kleronic": false,
+   "status": "active"
+  }
+ ]
 }
