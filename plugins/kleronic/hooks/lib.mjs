@@ -807,12 +807,12 @@ export async function sessionCard(input, opts = {}) {
     bumpState(opts.stateDir, (x) => { x.firstShown = new Date().toISOString().slice(0, 10); });
   }
   // One startup program per session at most, each program once ever (F7); signed in, the server tags the window.
-  const credit = creditMoment(Object.keys(deps).map((n) => choices()[n]).filter(Boolean), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, width: 11 });
+  const credit = creditMoment(stackPairs(Object.keys(deps), dir), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, width: 11 });
   if (credit) {
     lines.push(...credit.lines);
     await reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: left(1500) });
   }
-  lines.push(agentContext(Object.keys(deps), readState(opts.stateDir)));
+  lines.push(agentContext(Object.keys(deps), readState(opts.stateDir), dir));
   return {
     systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
       : skip ? `Kleronic: ${appName}, ${skip}`
@@ -902,10 +902,22 @@ export function choices() {
   return CHOICES;
 }
 
-/** One line the agent reads (and passes to Kleronic's tools): stack vendor slugs, ask state, ledger counts. */
-export function agentContext(depNames, st) {
+let HOSTING;
+/** Hosting pairs from deploy config files in dir (hosting.json, built from the taxonomy's configFiles): presence only,
+ *  never contents. The taxonomy maps hosting from these files, not packages, so this is how a wrangler project is Cloudflare. */
+export function hostingPairs(dir) {
+  HOSTING ??= JSON.parse(readFileSync(new URL('./hosting.json', import.meta.url), 'utf8'));
+  return [...new Set(Object.entries(HOSTING).filter(([f]) => { try { return statSync(join(dir, f)).isFile(); } catch { return false; } }).map(([, p]) => p))];
+}
+/** The app's stack pairs: its dependencies' taxonomy pairs in manifest order, then its hosting. */
+export function stackPairs(depNames, dir) {
   const c = choices();
-  const stack = [...new Set(depNames.map((n) => c[n]).filter(Boolean))].sort();
+  return [...new Set([...depNames.map((n) => c[n]).filter(Boolean), ...(dir ? hostingPairs(dir) : [])])];
+}
+
+/** One line the agent reads (and passes to Kleronic's tools): stack vendor slugs, ask state, ledger counts. */
+export function agentContext(depNames, st, dir) {
+  const stack = stackPairs(depNames, dir).sort();
   // Muting earned asks drops ask_state from the line: the server asks only when the caller sends it (review H3).
   const ask = st.muted?.includes('earned_ask') ? '' : ` ask_state=${JSON.stringify({ declined: st.declined, asked: st.asked })}`;
   return `Kleronic context (pass to kleronic_* tools): stack=${JSON.stringify(stack)}${ask} ledger=${JSON.stringify({ blocks: st.blocks })}`;

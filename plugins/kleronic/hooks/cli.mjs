@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fitScreen, readRecord, releasesScreen } from './history.mjs';
-import { authHeader, bumpState, sessionAllowed, choices, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
+import { authHeader, bumpState, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
 import { AGE_LABEL, AGES, EARNS_NOTHING, matchPrograms, savingsNote, STAGE_LABEL, STAGES } from './credits.mjs';
 
 const pad = (l) => l.padEnd(11);
@@ -39,12 +39,11 @@ async function tool(io, name, args, headers = {}) {
   return r?.body?.result?.content?.[0]?.text ?? null;
 }
 
-/** The stack pairs of the app in cwd, as the session card's context line has them (taxonomy pairs only). */
+/** The stack pairs of the app in cwd, as the session card's context line has them (taxonomy pairs only, hosting from config files). */
 export function stackOf(cwd) {
   let deps = {};
   try { const pj = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return []; }
-  const c = choices();
-  return [...new Set(Object.keys(deps).map((n) => c[n]).filter(Boolean))].sort();
+  return stackPairs(Object.keys(deps), cwd).sort();
 }
 
 /** Opens GitHub's device page in the browser where there is one; never a shell, only GitHub URLs. */
