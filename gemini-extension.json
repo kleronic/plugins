@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "Kleronic advisor: what worked in shipped apps like yours. Read-only.",
   "mcpServers": { "kleronic": { "httpUrl": "https://mcp.kleronic.com/mcp" } }
 }

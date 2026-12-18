@@ -1024,17 +1024,17 @@ export async function sessionCard(input, opts = {}) {
 
 // ---------- decision-time hint (2.3): no network, no prompt stored ----------
 
-const VERBS = /\b(add|adding|choose|choosing|pick|picking|which|switch|switching|replace|replacing|set up|setting up|setup|integrate|integrating)\b/i;
+const VERBS = /\b(add|adding|choose|choosing|pick|picking|which|switch|switching|replace|replacing|set up|setting up|setup|integrate|integrating|should (?:we|i) use|(?:use|using) \S+ or|move to|moving to|migrate|migrating|recommend)\b/i;
 export const CATEGORIES = {
-  auth: /\b(auth|authentication|login|sign[- ]?in)\b/i,
+  auth: /\b(auth|authentication|login|sign[- ]?in|clerk|auth0|magic links?)\b/i,
   vector: /\b(vector|embeddings?)\b/i,
-  database: /\b(database|db|postgres|orm)\b/i,
-  payments: /\b(payments?|billing|subscriptions?|checkout|paywall)\b/i,
+  database: /\b(database|db|postgres|orm|backend as a service|baas|supabase|firebase|mongodb|neon|convex|sqlite)\b/i,
+  payments: /\b(payments?|billing|subscriptions?|checkout|paywall|stripe|revenuecat|in-app purchases?)\b/i,
   email: /\b(email|e-mail|transactional mail)\b/i,
-  analytics: /\b(analytics|tracking|telemetry)\b/i,
-  ai_sdk: /\b(ai sdk|llm|openai|anthropic|model provider)\b/i,
+  analytics: /\b(analytics|tracking|telemetry|posthog|mixpanel)\b/i,
+  ai_sdk: /\b(ai sdk|llm|openai|anthropic|model provider|(?:ai|llm|language|chat) models?|which model|gemini|claude|gpt-?[0-9.o]*|mistral|llama|openrouter)\b/i,
   queue: /\b(queue|background jobs?|cron)\b/i,
-  hosting: /\b(hosting|deploy(?:ment)? target|host)\b/i,
+  hosting: /\b(hosting|deploy(?:ment)? target|host|deploy(?:ing)? (?:to|on)|vercel|netlify|fly\.io|railway|cloudflare (?:workers|pages))\b/i,
   pricing: /\b(pricing|price points?|plans?)\b/i,
 };
 
@@ -1058,7 +1058,7 @@ export function promptHint(input, { stateDir = tmpdir(), home } = {}) {
   try { seen = JSON.parse(readFileSync(file, 'utf8')); } catch { seen = []; }
   if (seen.includes(cat) || cat === 'pricing') return null; // no pricing cells yet: nothing to consult
   try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, JSON.stringify([...seen, cat])); } catch { /* fail open */ }
-  const label = cat === 'ai_sdk' ? 'AI SDK' : cat;
+  const label = cat === 'ai_sdk' ? 'AI model or SDK' : cat;
   return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like a ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat === 'vector' ? 'vector-db' : cat === 'queue' ? 'jobs' : cat} and the stack from the Kleronic context line.` } };
 }
 
