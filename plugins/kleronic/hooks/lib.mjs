@@ -290,6 +290,8 @@ export function publicOnly(specs, conf, publicSnapshot = new Set()) {
 export async function getJson(fetchImpl, url, init, ms) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), ms);
+  // A caller's own signal (a lookup no longer needed) stops this request too.
+  if (init?.signal) { if (init.signal.aborted) ctl.abort(); else init.signal.addEventListener('abort', () => ctl.abort(), { once: true }); }
   try {
     const r = await fetchImpl(url, { ...init, signal: ctl.signal });
     // Cancel any body we won't read, so the socket is released and nothing is left
@@ -364,6 +366,62 @@ export function visibilityCache(sessionId, stateDir, now = Date.now()) {
     save: () => {
       if (!sid || !dirty) return;
       try { mkdirSync(stateDirOf(stateDir), { recursive: true }); writeFileSync(path, JSON.stringify({ session: sid, at, v }), { mode: 0o600 }); dirty = false; } catch { /* fail open: a cache */ }
+    },
+  };
+}
+
+/** Guard verdicts per name@version (A4: the guard answers inside 300 ms at p95). A clean answer, malware, or a High or
+ *  Critical block with its checked fix (or no fix) is kept for 6 hours; an unchecked answer, a typo and a fix lookup
+ *  that failed are never kept, so they are asked again next time. Why 6 hours is safe: a name@version answered clean
+ *  was already installed on this machine at that moment, so re-adding it within the window changes nothing that a
+ *  fresh lookup would have stopped; a block only gets more conservative with age. Unversioned adds (`npm i zod`) always
+ *  ask npm for today's latest first, so a new release is never judged by an older version's verdict.
+ *  One file in the Kleronic folder (mode 0600): SHA-256 prefixes of name@version, the time, and the verdict (advisory
+ *  id, severity, fix version, or for a typo the public name npm's search suggested), never the name looked up. Kept on disk only for a real hook run (a session id); in memory otherwise. */
+export const VERDICT_TTL_MS = 6 * 3600e3;
+/** A name npm doesn't have is kept only 10 minutes: an agent retrying the same typo is answered at once, and a package
+ *  someone publishes is seen soon after. Kept or not, a missing name is only ever blocked, never let through. */
+export const MISSING_TTL_MS = 10 * 60e3;
+const NAME = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
+const VERDICT_FILE = 'verdicts.json';
+const VERDICT_MAX = 2000;
+const EXACT = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+export const exactVersion = (v) => (EXACT.test(String(v ?? '')) ? String(v) : null);
+export function verdictCache(sessionId, stateDir, now = Date.now()) {
+  const path = join(stateDirOf(stateDir), VERDICT_FILE);
+  const key = (n, v) => createHash('sha256').update(`kleronic-verdict:${n}@${v}`).digest('hex').slice(0, 24);
+  let v = {}, dirty = false;
+  if (sessionId) {
+    try { const j = JSON.parse(readFileSync(path, 'utf8')); if (j && typeof j.v === 'object' && j.v) v = j.v; } catch { /* no cache yet */ }
+  }
+  /** What a verdict may hold, re-checked on every read: anything else is a miss, never a verdict. */
+  const valid = (r) => r === 'c' || (r && typeof r === 'object' && (
+    (r.kind === 'missing' && (r.suggestion === undefined || (NAME.test(String(r.suggestion)) && String(r.suggestion).length <= 214)))
+    || (r.kind === 'malware' && /^MAL-[\w.-]{1,60}$/.test(String(r.id)))
+    || (r.kind === 'cve' && /^[\w.:-]{1,80}$/.test(String(r.id)) && ['HIGH', 'CRITICAL'].includes(r.sev) && r.fix && (
+      r.fix.kind === 'none' || (r.fix.kind === 'fix' && EXACT.test(String(r.fix.version)) && ['same', 'older', 'major', 'older-major'].includes(r.fix.tier))))));
+  return {
+    /** undefined on a miss; null for clean; else the block, with name and version put back. */
+    get: (n, ver) => {
+      if (!exactVersion(ver) && ver !== '*') return undefined;
+      const e = v[key(n, ver)];
+      if (!e || !Number.isFinite(e.at) || now - e.at > (ver === '*' ? MISSING_TTL_MS : VERDICT_TTL_MS) || e.at > now + 60e3 || !valid(e.r)) return undefined;
+      if (ver === '*' !== (e.r?.kind === 'missing')) return undefined;
+      if (e.r === 'c') return null;
+      if (e.r.kind === 'missing') return { kind: 'missing', name: n, ...(e.r.suggestion ? { suggestion: e.r.suggestion } : {}) };
+      return e.r.kind === 'malware' ? { kind: 'malware', name: n, id: e.r.id } : { kind: 'cve', name: n, version: ver, id: e.r.id, sev: e.r.sev, fix: e.r.fix };
+    },
+    set: (n, ver, r) => {
+      if (!exactVersion(ver) && !(ver === '*' && r?.kind === 'missing')) return;
+      const keep = r === null ? 'c' : r?.kind === 'missing' ? { kind: 'missing', ...(r.suggestion ? { suggestion: r.suggestion } : {}) } : r?.kind === 'malware' ? { kind: 'malware', id: r.id }
+        : r?.kind === 'cve' && (r.fix?.kind === 'fix' || r.fix?.kind === 'none') ? { kind: 'cve', id: r.id, sev: r.sev, fix: r.fix.kind === 'fix' ? { kind: 'fix', version: r.fix.version, tier: r.fix.tier } : { kind: 'none' } } : undefined;
+      if (keep === undefined || !valid(keep)) return;
+      v[key(n, ver)] = { at: now, r: keep }; dirty = true;
+    },
+    save: () => {
+      if (!sessionId || !dirty) return;
+      const live = Object.entries(v).filter(([, e]) => Number.isFinite(e?.at) && now - e.at <= (e.r?.kind === 'missing' ? MISSING_TTL_MS : VERDICT_TTL_MS)).sort((a, b) => b[1].at - a[1].at).slice(0, VERDICT_MAX);
+      try { mkdirSync(stateDirOf(stateDir), { recursive: true }); writeFileSync(path, JSON.stringify({ v: Object.fromEntries(live) }), { mode: 0o600 }); dirty = false; } catch { /* fail open: a cache */ }
     },
   };
 }
@@ -527,15 +585,26 @@ export function editDistance(a, b) {
 
 /** Check one public package. Returns null when clean, or a block. A name npm doesn't show anonymously is handed to
  *  `notPublic(name)` first: 'skip' (a private package of the person's own) returns null and nothing more is asked;
- *  'ask' returns { kind: 'private' }; anything else is treated as a typo, which may search npm for the nearest name. */
-export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cache, notPublic, deadline } = {}) {
+ *  'ask' returns { kind: 'private' }; anything else is treated as a typo, which may search npm for the nearest name.
+ *  Fast path (A4): a verdict already reached for this name@version in the last 6 hours (`verdicts`) answers with no
+ *  request at all. Otherwise npm first (a name goes to OSV only once npm shows it anonymously), reading only the small
+ *  latest-version document, then OSV for that one version. Only a High or Critical answer goes on to the fix lookup:
+ *  the full advisory list and npm's version list, fetched together. */
+export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cache, verdicts, notPublic, deadline } = {}) {
   // Each request gets `per` ms, cut to what's left before `deadline` (the guard's whole budget), so the hook always
   // answers before its own timeout: a hook that's killed blocks nothing.
   const t = () => (deadline ? Math.max(1, Math.min(per, deadline - Date.now())) : per);
+  const given = spec.version && /^\d/.test(spec.version) ? spec.version : undefined;
+  // null is a clean verdict, so only undefined (no verdict) goes on to the typo entry.
+  let known = verdicts?.get(spec.name, given);
+  if (known === undefined) known = verdicts?.get(spec.name, '*');
+  if (known !== undefined) return known;
   const cached = cache?.get(spec.name);
   if (cached === 'private') return null;
-  const meta = cached === 'public' && spec.version && /^\d/.test(spec.version) ? { status: 200 }
-    : await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, t());
+  // npm's latest-version document (a few KB) says whether the name is public and what `latest` is; the full version list
+  // (up to megabytes) is read only on a block, for the fix.
+  const meta = cached === 'public' && given ? { status: 200 }
+    : await getJson(f, `${NPM}/${enc(spec.name)}/latest`, { headers: { accept: 'application/json' } }, t());
   if (meta.status === 404) {
     const np = notPublic?.(spec.name);
     // Never searched and never called a typo: a private scope's names stay between the person and npm.
@@ -549,27 +618,70 @@ export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cac
     const parts = (n) => [n, n.replace(/^@[^/]+\//, ''), n.startsWith('@') ? n.slice(1).split('/')[0] : n];
     const dist = (n) => Math.min(...parts(n).map((p) => editDistance(p, spec.name)));
     const best = cands.map((n) => [n, dist(n)]).sort((a, b) => a[1] - b[1])[0];
+    // npm's search lists this exact name, so it exists and only its latest-version document is missing (no `latest`
+    // tag): unknown, never called a typo.
+    if (cands.includes(spec.name)) throw new Error('latest version unreadable');
     if (best && best[1] <= 3) suggestion = best[0];
-    return { kind: 'missing', name: spec.name, suggestion };
+    const r = { kind: 'missing', name: spec.name, suggestion };
+    if (s?.body) verdicts?.set(spec.name, '*', r);
+    return r;
   }
   if (cached !== 'public') { cache?.set(spec.name, 'public'); cache?.save(); }
-  const version = spec.version && /^\d/.test(spec.version) ? spec.version : meta.body?.['dist-tags']?.latest;
-  const osv = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name: spec.name, ecosystem: 'npm' }, ...(version ? { version } : {}) }) }, t());
-  // OSV answers {} when a version has no advisories; anything else without a vulns list is unknown, never clear.
-  if (!osv.body || typeof osv.body !== 'object' || (osv.body.vulns !== undefined && !Array.isArray(osv.body.vulns))) throw new Error('advisories unreadable');
-  const { mal, high } = classify(osv.body.vulns || []);
-  if (mal.length) return { kind: 'malware', name: spec.name, id: mal[0].id };
-  if (!high.length) return null;
-  // Blocked: what to run instead is checked against every advisory the package has, not just the one that matched.
-  const fix = await findFix(spec.name, version, { fetch: f, ms: t(), meta: meta.body, seen: osv.body.vulns });
-  return { kind: 'cve', name: spec.name, version, ...high[0], fix };
+  const version = given ?? (typeof meta.body?.version === 'string' ? meta.body.version : undefined);
+  // An unversioned add whose latest was answered in the last 6 hours: the verdict for that exact version.
+  if (!given) { const k = verdicts?.get(spec.name, version); if (k !== undefined) return k; }
+  // OSV's own match for this one version, as advisory ids only (querybatch): a few bytes when clean, where the full
+  // answer with every advisory's text took 0.6 s more to read on a block (18 Dec, axios 1.7.2).
+  const pkg = { name: spec.name, ecosystem: 'npm' };
+  const b = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: [{ package: pkg, ...(version ? { version } : {}) }] }) }, t());
+  const res = Array.isArray(b.body?.results) && b.body.results.length === 1 ? b.body.results[0] : null;
+  // Anything but a list of ids (or none) is unknown, never clear; so is a list that runs to another page.
+  if (!res || typeof res !== 'object' || (res.vulns !== undefined && !Array.isArray(res.vulns)) || res.next_page_token) throw new Error('advisories unreadable');
+  const ids = [...new Set((res.vulns || []).map((v) => String(v?.id ?? '')))];
+  if (ids.some((id) => !id)) throw new Error('advisories unreadable');
+  if (!ids.length) { verdicts?.set(spec.name, version, null); return null; }
+  // A MAL- id is malware from OSV's match alone, details or not.
+  const malId = ids.find((id) => id.startsWith('MAL-'));
+  if (malId) { const r = { kind: 'malware', name: spec.name, id: malId }; verdicts?.set(spec.name, version, r); return r; }
+  // Advisories match this version: their severities, and (on a High or Critical) the fix, come from the package's full
+  // advisory list, read alongside npm's version list. The version list is dropped unread if nothing here is High.
+  const stopVersions = new AbortController();
+  const allP = osvAll(f, spec.name, t()).catch(() => null);
+  const verP = getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, signal: stopVersions.signal }, t())
+    .then((r) => (r.body?.versions && typeof r.body.versions === 'object' ? r.body.versions : null), () => null);
+  try {
+    const all = await allP;
+    // In OSV's match order, so the advisory named first is the one OSV lists first for this version.
+    const matched = ids.map((id) => (all || []).find((v) => String(v.id) === id)).filter(Boolean);
+    const missing = ids.filter((id) => !matched.some((v) => String(v.id) === id));
+    // An id the full list didn't hold (or no full list): its own record, or the package stays unchecked.
+    if (missing.length > 10) throw new Error('advisories unreadable');
+    const got = await pool(missing, 6, (id) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, t()).then((v) => (v.body && typeof v.body === 'object' && String(v.body.id) === id ? v.body : null), () => null));
+    if (got.some((v) => !v)) throw new Error('advisories unreadable');
+    const { high } = classify(ids.map((id) => [...matched, ...got].find((v) => String(v.id) === id)));
+    if (!high.length) { verdicts?.set(spec.name, version, null); return null; }
+    // Blocked: what to run instead is checked against every advisory the package has, not just the ones that matched.
+    const versions = await verP;
+    const fix = !all ? { kind: 'unknown', why: "OSV didn't answer" } : !versions ? { kind: 'unknown', why: "npm didn't answer" }
+      : safeFix(spec.name, version, [...all, ...got], versions);
+    const r = { kind: 'cve', name: spec.name, version, ...high[0], fix };
+    verdicts?.set(spec.name, version, r);
+    return r;
+  } finally { stopVersions.abort(); }
 }
 
 // ---------- hook outputs ----------
 
 const pad = (l) => l.padEnd(11);
 
-/** Guard: PreToolUse on Bash. Returns hook JSON or null (allow silently). */
+/** Guard: PreToolUse on Bash. Returns hook JSON or null (allow silently).
+ *  Time (A4, plan section 10: p95 under 300 ms): a name@version answered in the last 6 hours answers from
+ *  `verdicts.json` with no request; otherwise npm's small latest-version document, then OSV for that version, and on a
+ *  High or Critical only, the fix lookup (full advisory list and version list together).
+ *  On timeout it fails safe, never open: every request gets at most 2.5 s and the whole check 8 s (inside the hook's
+ *  10 s, so it is never killed, which would let the install through). A package not answered by then gets a question
+ *  ("Unchecked ... nothing was installed"), never a silent allow and never a block; a block whose fix lookup timed out
+ *  still blocks, naming no version. Unanswered checks are never cached, so the next add asks again. */
 export async function guard(input, opts = {}) {
   if (input?.tool_name !== 'Bash') return null;
   const command = String(input.tool_input?.command || '');
@@ -581,6 +693,7 @@ export async function guard(input, opts = {}) {
   // Upgrade detection (review M4): what the manifest held before this command, for the field line after it.
   stashBefore(command, pub, cwd, opts.stateDir, opts.now);
   const cache = opts.cache || visibilityCache(input.session_id, opts.stateDir);
+  const verdicts = opts.verdicts || verdictCache(input.session_id, opts.stateDir);
   const manifest = new Set(Object.keys(manifestDeps(cwd)));
   // A name npm doesn't show anonymously (review M1): already a dependency, or in a scope with its own token, is the
   // person's private package (allowed, nothing searched); a new scoped name while they hold an npm token may be theirs
@@ -593,24 +706,40 @@ export async function guard(input, opts = {}) {
   let current = pub[0]?.name;
   // The whole check fits in 8 s, inside the hook's 10 s timeout with room for node to start; past it, the person is asked.
   const deadline = Date.now() + (opts.budgetMs ?? 8000);
+  // What the guard did, as one enum count (A2): the counts leave only as totals at the next session start.
+  const done = (event, out, pending) => {
+    bumpState(opts.stateDir, (st) => {
+      if (event === 'guard_block') st.blocks = (st.blocks || 0) + 1;
+      tally(st, event);
+      if (event === 'guard_allow') {
+        // The agent ran what a block told it to (the named safe version, or the suggested name): a fix taken.
+        const hit = pub.map((s) => [fixKey(s.name, exactVersion(s.version)), fixKey(s.name)]).flat().find((k) => st.fixPending[k]);
+        if (hit) { delete st.fixPending[hit]; tally(st, 'guard_fix_taken'); }
+      }
+      if (pending) st.fixPending[pending] = Date.now();
+    });
+    verdicts.save();
+    return out;
+  };
   try {
     for (const spec of pub) {
       current = spec.name;
-      const r = await checkPackage(spec, { ...opts, cache, notPublic, deadline });
+      const r = await checkPackage(spec, { ...opts, cache, verdicts, notPublic, deadline });
       if (!r) continue;
       if (r.kind === 'private') {
-        return {
+        return done('guard_ask', {
           hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
             `${pad('Not public')}${r.name} isn't on public npm (private, or a typo)`,
             `${pad('Why')}allow it if it's your private package; nothing was installed`,
           ].join('\n') },
           systemMessage: `Kleronic: ${r.name} isn't on public npm; allow it if it's yours`,
-        };
+        });
       }
-      let fixCmd, why, head;
+      let fixCmd, why, head, pending;
       if (r.kind === 'missing') {
         head = `${r.name} does not exist on npm (likely typo)`;
         fixCmd = r.suggestion ? command.replace(r.name, r.suggestion) : undefined;
+        if (r.suggestion) pending = fixKey(r.suggestion);
         why = 'nonexistent names are a slopsquatting risk; nothing was installed';
       } else if (r.kind === 'malware') {
         head = `${r.name} is flagged as malware (${r.id})`;
@@ -620,17 +749,18 @@ export async function guard(input, opts = {}) {
         const major = `${parseVer(r.version)?.major ?? '?'}.x`;
         if (r.fix.kind === 'none') {
           // Nothing to run instead, so not a block (plan: blocks name the safe version); the person decides.
-          return {
+          return done('guard_ask', {
             hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
               `${pad('No fix')}${head}`,
               `${pad('Why')}every ${r.name} version has a High or Critical advisory`,
               `${pad('Allow')}only if you accept that risk; nothing was installed`,
             ].join('\n') },
             systemMessage: `Kleronic: no version of ${r.name} is clear of High and Critical advisories`,
-          };
+          });
         }
         if (r.fix.kind === 'fix') {
           fixCmd = command.replace(new RegExp(`${r.name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(@\\S+)?`), `${r.name}@${r.fix.version}`);
+          pending = fixKey(r.name, r.fix.version);
           why = `${{
             same: `lowest ${major} with no High or Critical advisory`,
             older: `nearest safe ${major} (none at or above ${r.version})`,
@@ -643,25 +773,24 @@ export async function guard(input, opts = {}) {
           why = `no safe version checked: ${r.fix.why}; nothing was installed`;
         }
       }
-      bumpState(opts.stateDir, (st) => { st.blocks = (st.blocks || 0) + 1; });
       const reason = [`${pad('Blocked')}${head}`, ...(fixCmd ? [`${pad('Run')}${fixCmd}`] : []), `${pad('Why')}${why}`].join('\n');
-      return {
+      return done('guard_block', {
         hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
         systemMessage: `Kleronic blocked ${r.name}: ${r.kind === 'missing' ? 'not on npm' : r.kind === 'malware' ? 'malware' : r.id}`,
-      };
+      }, pending);
     }
   } catch {
     // Fails closed to a question, not a block: a registry or advisory service that didn't answer leaves the package
     // unchecked, and an unchecked add is never let through as if clean (2 Dec). The person decides; nothing is installed yet.
-    return {
+    return done('guard_ask', {
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
         `${pad('Unchecked')}couldn't check advisories for ${current}`,
         `${pad('Why')}npm or OSV didn't answer in time; nothing was installed`,
       ].join('\n') },
       systemMessage: `Kleronic couldn't check advisories for ${current}`,
-    };
+    });
   }
-  return null;
+  return pub.length ? done('guard_allow', null) : null;
 }
 
 /** Runs `fn` over `items`, `n` at a time, in order of results. */
@@ -700,7 +829,9 @@ export function readManifest(dir) {
 
 export async function sessionCard(input, opts = {}) {
   const dir = input?.cwd || process.cwd();
-  if (!existsSync(join(dir, 'package.json'))) return null;
+  // Earlier sessions' counts leave now, alongside the card's own checks (A2); this card's are counted for the next one.
+  const flushed = flushCounts({ stateDir: opts.stateDir, fetch: opts.fetch || fetch, url: opts.url, ms: 1500, env: opts.env });
+  if (!existsSync(join(dir, 'package.json'))) { await flushed; return null; }
   const t0 = Date.now();
   // Every network step fits inside the SessionStart hook's 15 s limit, with room to print: each request gets at most
   // what's left of this budget, and whatever didn't answer in it is reported as unchecked.
@@ -745,6 +876,11 @@ export async function sessionCard(input, opts = {}) {
     const r = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: pub.map((d) => ({ package: { name: d.name, ecosystem: 'npm' }, version: d.version })) }) }, left(ms));
     const results = r.body?.results;
     if (Array.isArray(results) && results.length === pub.length) {
+      // Every package OSV lists no advisory for at its installed version is a clean guard verdict too, so re-adding it
+      // this session answers with no lookup (A4).
+      const verdicts = opts.verdicts || verdictCache(input?.session_id, opts.stateDir);
+      results.forEach((x, i) => { if (x && typeof x === 'object' && (x.vulns === undefined || (Array.isArray(x.vulns) && !x.vulns.length))) verdicts.set(pub[i].name, pub[i].version, null); });
+      verdicts.save();
       const ids = results.map((x, i) => [pub[i], (x?.vulns || []).map((v) => String(v.id))]).filter(([, v]) => v.length);
       const read = ids.slice(0, CARD_MAX_DEPS);
       for (const [dep] of ids.slice(CARD_MAX_DEPS)) unchecked.push(dep.name);
@@ -782,6 +918,7 @@ export async function sessionCard(input, opts = {}) {
     }
   } catch { checked = false; /* the card still renders from local manifests, saying advisories weren't checked */ }
   // Names the first unchecked package when the line fits one screen (78 columns), else counts them.
+  const recordLines = await record.then((r) => (r ? cardLines(r, { newTag: r.newTag }) : []), () => []);
   const named = unchecked.length > 1 ? `${unchecked[0]} (+${unchecked.length - 1} more)` : unchecked[0];
   const which = named && named.length <= 36 ? named : `${unchecked.length} package${unchecked.length > 1 ? 's' : ''}`;
   const asked = pub.length + npmUnknown.length;
@@ -794,9 +931,9 @@ export async function sessionCard(input, opts = {}) {
     ...(fix.length && unchecked.length ? [`${pad('Unchecked')}${which}: advisories didn't load`] : []),
     // Private names are named nowhere, not even here: a count only.
     ...(skipped && list.some((d) => d.version || d.private) ? [`${pad('Skipped')}${skipped}: not checked`] : []),
-    ...await record.then((r) => (r ? cardLines(r, { newTag: r.newTag }) : []), () => []),
+    ...recordLines,
     `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs · clean adds silent`,
-    `${pad('Sent')}package names, versions only. No code, no chats.`,
+    `${pad('Sent')}package names and versions, usage counts. No code, no chats.`,
   ];
   const st = readState(opts.stateDir);
   // The card never asks (founder-plugin.md 1): what sign-in unlocks is named once, in the first session, and only once
@@ -812,7 +949,9 @@ export async function sessionCard(input, opts = {}) {
     lines.push(...credit.lines);
     await reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: left(1500) });
   }
+  bumpState(opts.stateDir, (x) => { tally(x, 'card_shown'); if (recordLines.length) tally(x, 'record_line'); if (credit) tally(x, 'credit_line'); });
   lines.push(agentContext(Object.keys(deps), readState(opts.stateDir), dir));
+  await flushed;
   return {
     systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
       : skip ? `Kleronic: ${appName}, ${skip}`
@@ -872,6 +1011,18 @@ const SOURCES = ['github', 'revenuecat', 'posthog', 'polar', 'paddle', 'stripe',
  *  The guard's blocks are never mutable, and quiet mode never silences them either. */
 export const MOMENTS = ['guard_line', 'advise', 'earned_ask', 'credits', 'record'];
 export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'hint to ask Kleronic at a stack choice', earned_ask: 'connect asks at the end of answers', credits: 'startup credit lines for your stack', record: 'agent and release lines from local git' };
+/** What the plugin did on this machine, as counts of these events only (A2). They leave as totals, never with a name,
+ *  path, version or time finer than the day the server receives them, through kleronic-mcp's POST /count into
+ *  ops.service_daily (migration 0042). Ratings are counted there already (kleronic_rate). */
+export const PLUGIN_EVENTS = ['card_shown', 'record_line', 'credit_line', 'field_line', 'guard_allow', 'guard_block', 'guard_ask', 'guard_fix_taken'];
+const COUNT_CAP = 1000;
+export function tally(st, event, n = 1) {
+  if (!PLUGIN_EVENTS.includes(event) || st.countsOff) return;
+  st.counts[event] = Math.min(COUNT_CAP, (st.counts[event] || 0) + n);
+}
+/** A block's fix, kept as a hash for 30 minutes so the next allowed add of exactly that can count as a fix taken. */
+const FIX_MS = 30 * 60e3;
+export const fixKey = (name, version) => createHash('sha256').update(`kleronic-fix:${name}@${version || '*'}`).digest('hex').slice(0, 16);
 export function readState(dir) {
   try {
     const s = JSON.parse(readFileSync(join(stateDirOf(dir), 'state.json'), 'utf8'));
@@ -884,12 +1035,20 @@ export function readState(dir) {
     for (const [k, v] of Object.entries(s.creditsShown && typeof s.creditsShown === 'object' ? s.creditsShown : {}).slice(0, 200)) {
       if (/^[a-z0-9][a-z0-9-]{1,40}$/.test(k) && /^\d{4}-\d{2}-\d{2}$/.test(String(v))) out.creditsShown[k] = v;
     }
+    if (s.countsOff === true) out.countsOff = true;
+    out.counts = {};
+    for (const e of PLUGIN_EVENTS) if (Number.isInteger(s.counts?.[e]) && s.counts[e] > 0) out.counts[e] = Math.min(COUNT_CAP, s.counts[e]);
+    out.fixPending = {};
+    const now = Date.now();
+    for (const [k, at] of Object.entries(s.fixPending && typeof s.fixPending === 'object' ? s.fixPending : {}).slice(-20)) {
+      if (/^[0-9a-f]{16}$/.test(k) && Number.isFinite(at) && now - at < FIX_MS && at <= now + 60e3) out.fixPending[k] = at;
+    }
     for (const k of SOURCES) {
       if (Number.isInteger(s.declined?.[k])) out.declined[k] = s.declined[k];
       if (/^\d{4}-\d{2}-\d{2}$/.test(String(s.asked?.[k] ?? ''))) out.asked[k] = s.asked[k];
     }
     return out;
-  } catch { return { blocks: 0, lines: 0, declined: {}, asked: {}, quiet: false, muted: [], credits: {}, creditsShown: {} }; }
+  } catch { return { blocks: 0, lines: 0, declined: {}, asked: {}, quiet: false, muted: [], credits: {}, creditsShown: {}, counts: {}, fixPending: {} }; }
 }
 export function bumpState(dir, f) {
   try { const st = readState(dir); f(st); mkdirSync(stateDirOf(dir), { recursive: true }); writeFileSync(join(stateDirOf(dir), 'state.json'), JSON.stringify(st)); } catch { /* fail open */ }
@@ -1001,6 +1160,27 @@ export function setCreditAnswers(dir, answers) {
   const a = cleanAnswers(answers);
   if (!a.stage && !a.age) return false;
   bumpState(dir, (x) => { x.credits = { ...x.credits, ...a }; });
+  return true;
+}
+
+/** The user agent the plugin's counts carry: Claude Code sets CLAUDECODE=1 for its hooks, so those count as claude_code
+ *  (kleronic-mcp clientOfName); other hosts count as other. Nothing about the machine. */
+export const pluginAgent = (env = process.env) => (env.CLAUDECODE === '1' ? 'kleronic-plugin (claude-code)' : 'kleronic-plugin');
+/** Sends this machine's pending counts (PLUGIN_EVENTS totals, nothing else: no name, path, version, session or
+ *  identifier, not even the Kleronic session) to kleronic-mcp's POST /count, and takes what was sent off the local
+ *  totals once it's accepted. Only to Kleronic's own endpoints (sessionAllowed). Off with `kleronic counts off` or
+ *  DO_NOT_TRACK=1; Kleronic's own checks (KLERONIC_INTERNAL=1) are marked so the service counts them apart as internal.
+ *  Silent on any failure: the counts wait for the next session. */
+export async function flushCounts({ stateDir, fetch: f = fetch, url = MCP_URL, ms = 1500, env = process.env } = {}) {
+  const st = readState(stateDir);
+  const counts = st.counts;
+  if (st.countsOff || env.DO_NOT_TRACK === '1' || !Object.keys(counts).length || !sessionAllowed(url)) return false;
+  try {
+    const r = await getJson(f, new URL('/count', url).href, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json',
+      'user-agent': pluginAgent(env), ...(env.KLERONIC_INTERNAL === '1' ? { 'x-kleronic-internal': '1' } : {}) }, body: JSON.stringify({ counts }) }, ms);
+    if (r.status !== 200 || r.body?.ok !== true) return false;
+  } catch { return false; }
+  bumpState(stateDir, (x) => { for (const [e, n] of Object.entries(counts)) { const left = (x.counts[e] || 0) - n; if (left > 0) x.counts[e] = left; else delete x.counts[e]; } });
   return true;
 }
 
@@ -1117,7 +1297,7 @@ export async function fieldLine(input, opts = {}) {
   const shown = head ? (head.state === 'published' && head.fig ? `${head.label} ${Math.round(head.fig.value * 100)}% (${Math.round(head.fig.ci[0] * 100)}–${Math.round(head.fig.ci[1] * 100)}%, n ${head.fig.n})` : `no published field data for ${pkgs[0].name} yet`) : null;
   const text = [a && r2text(a), credit && credit.lines.join('\n')].filter(Boolean).join('\n');
   if (!text) return null;
-  if (a) bumpState(opts.stateDir, (st) => { st.lines = (st.lines || 0) + 1; });
+  bumpState(opts.stateDir, (st) => { if (a) { st.lines = (st.lines || 0) + 1; tally(st, 'field_line'); } if (credit) tally(st, 'credit_line'); });
   const msg = shown ?? a?.notes?.[0] ?? (credit ? `${credit.match.program.vendor} has a startup program (Kleronic earns nothing from this)` : 'checked');
   return { systemMessage: `Kleronic: ${msg}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
 }

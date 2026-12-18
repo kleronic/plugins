@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fitScreen, readRecord, releasesScreen } from './history.mjs';
-import { authHeader, bumpState, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
+import { authHeader, bumpState, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, PLUGIN_EVENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
 import { AGE_LABEL, AGES, EARNS_NOTHING, matchPrograms, savingsNote, STAGE_LABEL, STAGES } from './credits.mjs';
 
 const pad = (l) => l.padEnd(11);
@@ -124,7 +124,25 @@ async function status(io) {
     `${pad('Quiet')}${st.quiet ? 'on: only the guard speaks' : 'off'}`,
     `${pad('Moments')}${MOMENTS.map((m) => `${m} ${st.muted.includes(m) ? 'muted' : 'on'}`).join(' · ')}`,
     `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs (never muted)`,
-    `${pad('Sent')}package names, versions only. No code, no chats.`,
+    `${pad('Counts')}${st.countsOff ? 'off' : 'on'} · \`kleronic counts\` shows exactly what's sent`,
+    `${pad('Sent')}package names and versions, usage counts. No code, no chats.`,
+  ].join('\n'));
+  return 0;
+}
+
+/** `kleronic counts [on|off]`: the usage counts waiting to be sent, exactly as they'll be sent (fixed event names and
+ *  totals, nothing else), and the switch. Off stops counting and sending; DO_NOT_TRACK=1 does the same. */
+function countsCmd(io, [arg]) {
+  if (arg !== undefined && arg !== 'on' && arg !== 'off') { io.out('usage: kleronic counts [on|off]'); return 1; }
+  if (arg) bumpState(io.home, (st) => { if (arg === 'off') { st.countsOff = true; st.counts = {}; } else delete st.countsOff; });
+  const st = readState(io.home);
+  const pending = PLUGIN_EVENTS.filter((e) => st.counts[e]).map((e) => `${e} ${st.counts[e]}`).join(', ') || 'none';
+  io.out([
+    `${pad('Counts')}${st.countsOff ? 'off: nothing is counted or sent' : 'on'}`,
+    `${pad('Waiting')}${st.countsOff ? 'none' : pending}`,
+    `${pad('Sent as')}{"counts":{"<event>":<total>}} at the next session start`,
+    `${pad('')}nothing else: no package, repo, path, version or ID`,
+    `${pad('')}kleronic counts off · kleronic counts on`,
   ].join('\n'));
   return 0;
 }
@@ -173,7 +191,7 @@ async function del(io, args) {
     else { io.out(`${pad('Kleronic')}couldn't reach Kleronic, so nothing was deleted. Run it again in a minute.`); return 1; }
   }
   const dir = stateDirOf(io.home);
-  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
   io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone. Public repos stay measured as public software, keyed, like any other.`,
     `${pad('Plugin')}still installed; \`kleronic uninstall\` shows how to remove it.`].join('\n'));
@@ -226,6 +244,7 @@ export const HELP = `kleronic: Kleronic in your coding agent
   status             sign-in, quiet mode and moments
   quiet on|off       only the guard speaks
   moments            list moments; mute or restore one
+  counts [on|off]    the usage counts sent (event totals only); turn them off
   sources            sources detected for this app and what each unlocks
   credits            official startup credits for this app's stack
   fit                your repo's agents and how their changes held up (local git)
@@ -260,6 +279,7 @@ export async function main(argv, over = {}) {
     case 'headers': return headers(io);
     case 'quiet': return quiet(io, rest);
     case 'moments': return moments(io, rest);
+    case 'counts': return countsCmd(io, rest);
     case 'sources': return sources(io);
     case 'credits': return credits(io, rest);
     case 'fit': return fitCmd(io);
