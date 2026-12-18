@@ -1,1 +1,1 @@
-{ "mcpServers": { "kleronic": { "type": "http", "url": "https://kleronic-mcp.kleronic.workers.dev/mcp", "headersHelper": "node \"${CLAUDE_PLUGIN_ROOT}/bin/kleronic\" headers" } } }
+{ "mcpServers": { "kleronic": { "type": "http", "url": "https://mcp.kleronic.com/mcp", "headersHelper": "node \"${CLAUDE_PLUGIN_ROOT}/bin/kleronic\" headers" } } }

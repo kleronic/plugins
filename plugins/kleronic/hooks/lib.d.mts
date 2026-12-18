@@ -6,7 +6,7 @@ export type VisibilityCache = { get(name: string): 'public' | 'private' | undefi
 export type FetchLike = (url: string, init?: any) => Promise<{ ok: boolean; status: number; json(): Promise<any>; body?: { cancel?(): Promise<void> } | null }>;
 export type Verdict = null | { kind: 'missing'; name: string; suggestion?: string } | { kind: 'malware'; name: string; id: string } | { kind: 'cve'; name: string; version: string; id: string; sev: string; fix: Fix };
 export type VerdictCache = { get(name: string, version: string | undefined): Verdict | undefined; set(name: string, version: string | undefined, r: any): void; save(): void };
-export type Opts = { fetch?: FetchLike; ms?: number; budgetMs?: number; deadline?: number; cache?: VisibilityCache; verdicts?: VerdictCache; env?: Record<string, string | undefined>; notPublic?: (name: string) => 'skip' | 'ask' | undefined; conf?: RegistryConf; publicSnapshot?: Set<string>; stateDir?: string; url?: string; before?: Record<string, string>; now?: number; programs?: import('./credits.mjs').Program[] };
+export type Opts = { fetch?: FetchLike; ms?: number; budgetMs?: number; deadline?: number; cache?: VisibilityCache; verdicts?: VerdictCache; env?: Record<string, string | undefined>; notPublic?: (name: string) => 'skip' | 'ask' | undefined; conf?: RegistryConf; publicSnapshot?: Set<string>; stateDir?: string; url?: string; before?: Record<string, string>; now?: number; programs?: import('./credits.mjs').Program[]; refreshCredits?: (o: { stateDir?: string; fetch?: FetchLike; ms?: number }) => Promise<boolean> };
 export type State = { blocks: number; lines: number; declined: Record<string, number>; asked: Record<string, string>; quiet: boolean; muted: string[]; firstShown?: string;
   credits: import('./credits.mjs').Answers; creditsShown: Record<string, string>; creditAsked?: string;
   counts: Partial<Record<PluginEvent, number>>; fixPending: Record<string, number>; countsOff?: true };
@@ -57,7 +57,7 @@ export function sessionCard(input: HookInput, opts?: Opts): Promise<HookOut>;
 export function matchCategory(prompt: string): string | null;
 export function stateFile(sessionId: string | undefined, dir?: string): string;
 export function promptHint(input: HookInput, opts?: { stateDir?: string; home?: string }): HookOut;
-export function runHook(fn: (input: any) => Promise<HookOut> | HookOut): Promise<void>;
+export function runHook(fn: (input: any, opts?: any) => Promise<HookOut> | HookOut, opts?: any): Promise<void>;
 export const MCP_URL: string;
 export const LOGIN_LIVE: boolean;
 export function stateDirOf(dir?: string): string;
@@ -89,7 +89,8 @@ export function priorVersions(specs: Spec[], dir: string): Record<string, string
 export function stashBefore(command: string, specs: Spec[], dir: string, stateDir?: string, now?: number): void;
 export function takeBefore(command: string, stateDir?: string, now?: number): Record<string, string> | undefined;
 
-export function creditPrograms(): import('./credits.mjs').Program[];
+export function creditPrograms(stateDir?: string): import('./credits.mjs').Program[];
+export function refreshCredits(opts?: { stateDir?: string; fetch?: typeof fetch; ms?: number; now?: number; url?: string }): Promise<boolean>;
 export function creditMoment(pairs: string[], opts?: { stateDir?: string; now?: number; programs?: import('./credits.mjs').Program[]; added?: boolean; width?: number; state?: State }): { match: import('./credits.mjs').Match; lines: string[]; ask: boolean } | null;
 export function setCreditAnswers(dir: string | undefined, answers: unknown): boolean;
 export function reportCreditShown(m: import('./credits.mjs').Match, opts?: { stateDir?: string; fetch?: FetchLike; url?: string; ms?: number }): Promise<boolean>;

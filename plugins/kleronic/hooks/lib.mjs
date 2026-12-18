@@ -10,7 +10,7 @@ import { join, resolve, dirname } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { lockVersions } from './lockfiles.mjs';
-import { cleanAnswers, creditLines, matchPrograms } from './credits.mjs';
+import { cleanAnswers, creditLines, matchPrograms, programProblems } from './credits.mjs';
 
 export { findLockfile, lockVersions, jsonc, LOCKFILES } from './lockfiles.mjs';
 import { cardLines, localRecord } from './history.mjs';
@@ -900,6 +900,9 @@ export async function sessionCard(input, opts = {}) {
   const conf = opts.conf || loadRegistryConf(dir);
   const f = opts.fetch || fetch;
   const ms = opts.ms || 8000;
+  // The live credits list (at most once a day; session-start.mjs passes refreshCredits here), alongside the advisory checks.
+  const credits = opts.programs || st0.quiet || st0.muted.includes('credits') || !opts.refreshCredits ? Promise.resolve(false)
+    : opts.refreshCredits({ stateDir: opts.stateDir, fetch: f, ms: left(2500) }).catch(() => false);
   const versioned = list.filter((d) => d.version && !d.private);
   const cfgPub = publicOnly(versioned, conf, opts.publicSnapshot);
   // Only names npm shows to anyone go to OSV (review M1: private scopes hosted on npm itself look public to every
@@ -999,6 +1002,7 @@ export async function sessionCard(input, opts = {}) {
     bumpState(opts.stateDir, (x) => { x.firstShown = new Date().toISOString().slice(0, 10); });
   }
   // One startup program per session at most, each program once ever (F7); signed in, the server tags the window.
+  await credits;
   const credit = creditMoment(stackPairs(Object.keys(deps), dir), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, width: 11 });
   if (credit) {
     lines.push(...credit.lines);
@@ -1191,10 +1195,40 @@ export const authHeader = (dir, url) => {
 // ---------- startup credits (F7): the bundled list, matched on this machine ----------
 
 let PROGRAMS;
-/** The bundled programs (credits.json, built from data/credits/programs.json); none when it can't be read. */
-export function creditPrograms() {
-  PROGRAMS ??= (() => { try { const p = JSON.parse(readFileSync(new URL('./credits.json', import.meta.url), 'utf8')).programs; return Array.isArray(p) ? p : []; } catch { return []; } })();
-  return PROGRAMS;
+/** The newest last_checked_on in a list ('' for none), so two copies of the list can be compared. */
+const newestCheck = (ps) => ps.reduce((m, p) => (/^\d{4}-\d{2}-\d{2}$/.test(String(p?.last_checked_on)) && p.last_checked_on > m ? p.last_checked_on : m), '');
+/** A list's programs that pass the checks the bundle does (credits.mjs programProblems), active only. The bundle leaves
+ *  page_sha256 out (the check's own field), so that one problem doesn't apply to a bundled copy. */
+const cleanList = (ps) => (Array.isArray(ps) ? ps.filter((p) => p && typeof p === 'object' && p.status === 'active'
+  && !programProblems(p).filter((x) => x !== 'active without page_sha256').length) : []);
+const CREDITS_CACHE = 'credits.json';
+/** The programs to match: the copy the live list last sent this machine (~/.kleronic/credits.json, refreshCredits) when it
+ *  is newer than the bundle the plugin shipped with, else the bundle (credits.json, built from data/credits/programs.json).
+ *  The monthly re-read reaches installed plugins this way, without a plugin release. None when neither can be read. */
+export function creditPrograms(stateDir) {
+  const bundled = (PROGRAMS ??= (() => { try { return cleanList(JSON.parse(readFileSync(new URL('./credits.json', import.meta.url), 'utf8')).programs); } catch { return []; } })());
+  let cached = [];
+  try { cached = cleanList(JSON.parse(readFileSync(join(stateDirOf(stateDir), CREDITS_CACHE), 'utf8')).programs); } catch { /* none yet */ }
+  return cached.length && newestCheck(cached) > newestCheck(bundled) ? cached : bundled;
+}
+
+/** Fetches the live list (GET <Kleronic endpoint origin>/credits.json: no body, no header, no session) at most once a day
+ *  and keeps it for creditPrograms. Only from Kleronic's own hosts or this machine (sessionAllowed), so KLERONIC_MCP set
+ *  by a cloned project can't feed it. Fails quietly: the bundle stands in. */
+export async function refreshCredits(opts = {}) {
+  const now = opts.now ?? Date.now();
+  const path = join(stateDirOf(opts.stateDir), CREDITS_CACHE);
+  try { if (now - statSync(path).mtimeMs < 864e5) return false; } catch { /* no cache yet */ }
+  const mcp = opts.url ?? endpointUrl();
+  if (!sessionAllowed(mcp)) return false;
+  try {
+    const r = await getJson(opts.fetch || fetch, new URL('/credits.json', mcp).href, { headers: { accept: 'application/json' } }, opts.ms ?? 2500);
+    const programs = cleanList(r.body?.programs);
+    if (r.status !== 200 || !programs.length) return false;
+    mkdirSync(stateDirOf(opts.stateDir), { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify({ source: 'kleronic', programs }), { mode: 0o600 });
+    return true;
+  } catch { return false; }
 }
 
 /** The credit lines for the first program the stack pairs match that this machine hasn't shown before, or null.
@@ -1204,7 +1238,7 @@ export function creditMoment(pairs, opts = {}) {
   const st = opts.state ?? readState(opts.stateDir);
   if (st.quiet || st.muted.includes('credits')) return null;
   const now = opts.now ?? Date.now();
-  const m = matchPrograms(opts.programs ?? creditPrograms(), pairs, st.credits, now).find((x) => !st.creditsShown[x.program.id]);
+  const m = matchPrograms(opts.programs ?? creditPrograms(opts.stateDir), pairs, st.credits, now).find((x) => !st.creditsShown[x.program.id]);
   if (!m) return null;
   const ask = !st.credits.stage && !st.credits.age && !st.creditAsked;
   const lines = creditLines(m, { answers: st.credits, added: opts.added === true, ask, width: opts.width ?? 14 });
@@ -1397,11 +1431,11 @@ export function recordAsk(input, opts = {}) {
 
 // ---------- entry helper ----------
 
-export async function runHook(fn) {
+export async function runHook(fn, opts) {
   let raw = '';
   for await (const chunk of process.stdin) raw += chunk;
   let out = null;
-  try { out = await fn(JSON.parse(raw || '{}')); } catch { out = null; }
+  try { out = await fn(JSON.parse(raw || '{}'), opts); } catch { out = null; }
   if (out) { delete out.ms; process.stdout.write(JSON.stringify(out)); }
   // Exit by letting the event loop drain, never process.exit(): exiting while fetch still
   // has work in flight (a socket or DNS lookup closing) makes Node on Windows call
