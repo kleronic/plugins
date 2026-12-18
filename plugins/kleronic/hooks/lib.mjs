@@ -75,6 +75,9 @@ export function parseInstall(command) {
         if (!tok.includes('=') && (VALUE_FLAGS.has(tok) || /^--@[^:\s]+:registry$/.test(tok) || (npmLike && tok === '-w'))) i++;
         continue;
       }
+      // An alias (`react@npm:other@1`) installs the package after `npm:`: that one is checked (review, 18 Dec).
+      const alias = /^(?:@[^/@\s]+\/)?[^@\s/]+@npm:(.+)$/.exec(tok);
+      if (alias) { const t = splitSpec(alias[1]); if (t) out.push(t); continue; }
       if (/^(?:\.|\/|~|file:|link:|git\+|git:|github:|https?:|workspace:)/.test(tok) || tok.includes('/') && !tok.startsWith('@')) continue;
       const spec = splitSpec(tok);
       if (spec && !(spec.version && /[:/]/.test(spec.version))) out.push(spec);
@@ -370,15 +373,18 @@ export function visibilityCache(sessionId, stateDir, now = Date.now()) {
   };
 }
 
-/** Guard verdicts per name@version (A4: the guard answers inside 300 ms at p95). A clean answer, malware, or a High or
- *  Critical block with its checked fix (or no fix) is kept for 6 hours; an unchecked answer, a typo and a fix lookup
- *  that failed are never kept, so they are asked again next time. Why 6 hours is safe: a name@version answered clean
- *  was already installed on this machine at that moment, so re-adding it within the window changes nothing that a
- *  fresh lookup would have stopped; a block only gets more conservative with age. Unversioned adds (`npm i zod`) always
- *  ask npm for today's latest first, so a new release is never judged by an older version's verdict.
+/** Guard verdicts per name@version (A4: the guard answers inside 300 ms at p95). A clean answer is kept for 1 hour;
+ *  malware, or a High or Critical block with its checked fix (or no fix), for 6 hours; an unchecked answer and a fix
+ *  lookup that failed are never kept, so they are asked again next time. Why clean is shorter (review, 18 Dec): a
+ *  compromised release is often clean in OSV for its first hours, until a MAL- advisory lands; a clean verdict must not
+ *  outlive that window, while agents' retries of the same add (what the cache is for) come within minutes. A block only
+ *  gets more conservative with age. Unversioned adds (`npm i zod`) and tags or ranges always ask npm what they resolve
+ *  to first, so a new release is never judged by an older version's verdict.
  *  One file in the Kleronic folder (mode 0600): SHA-256 prefixes of name@version, the time, and the verdict (advisory
  *  id, severity, fix version, or for a typo the public name npm's search suggested), never the name looked up. Kept on disk only for a real hook run (a session id); in memory otherwise. */
 export const VERDICT_TTL_MS = 6 * 3600e3;
+export const CLEAN_TTL_MS = 3600e3;
+const ttlOf = (r) => (r === 'c' ? CLEAN_TTL_MS : r?.kind === 'missing' ? MISSING_TTL_MS : VERDICT_TTL_MS);
 /** A name npm doesn't have is kept only 10 minutes: an agent retrying the same typo is answered at once, and a package
  *  someone publishes is seen soon after. Kept or not, a missing name is only ever blocked, never let through. */
 export const MISSING_TTL_MS = 10 * 60e3;
@@ -405,7 +411,7 @@ export function verdictCache(sessionId, stateDir, now = Date.now()) {
     get: (n, ver) => {
       if (!exactVersion(ver) && ver !== '*') return undefined;
       const e = v[key(n, ver)];
-      if (!e || !Number.isFinite(e.at) || now - e.at > (ver === '*' ? MISSING_TTL_MS : VERDICT_TTL_MS) || e.at > now + 60e3 || !valid(e.r)) return undefined;
+      if (!e || !Number.isFinite(e.at) || !valid(e.r) || now - e.at > Math.min(ttlOf(e.r), ver === '*' ? MISSING_TTL_MS : VERDICT_TTL_MS) || e.at > now + 60e3) return undefined;
       if (ver === '*' !== (e.r?.kind === 'missing')) return undefined;
       if (e.r === 'c') return null;
       if (e.r.kind === 'missing') return { kind: 'missing', name: n, ...(e.r.suggestion ? { suggestion: e.r.suggestion } : {}) };
@@ -420,7 +426,7 @@ export function verdictCache(sessionId, stateDir, now = Date.now()) {
     },
     save: () => {
       if (!sessionId || !dirty) return;
-      const live = Object.entries(v).filter(([, e]) => Number.isFinite(e?.at) && now - e.at <= (e.r?.kind === 'missing' ? MISSING_TTL_MS : VERDICT_TTL_MS)).sort((a, b) => b[1].at - a[1].at).slice(0, VERDICT_MAX);
+      const live = Object.entries(v).filter(([, e]) => Number.isFinite(e?.at) && now - e.at <= ttlOf(e.r)).sort((a, b) => b[1].at - a[1].at).slice(0, VERDICT_MAX);
       try { mkdirSync(stateDirOf(stateDir), { recursive: true }); writeFileSync(path, JSON.stringify({ v: Object.fromEntries(live) }), { mode: 0o600 }); dirty = false; } catch { /* fail open: a cache */ }
     },
   };
@@ -586,15 +592,62 @@ export function editDistance(a, b) {
 /** Check one public package. Returns null when clean, or a block. A name npm doesn't show anonymously is handed to
  *  `notPublic(name)` first: 'skip' (a private package of the person's own) returns null and nothing more is asked;
  *  'ask' returns { kind: 'private' }; anything else is treated as a typo, which may search npm for the nearest name.
- *  Fast path (A4): a verdict already reached for this name@version in the last 6 hours (`verdicts`) answers with no
+ *  Fast path (A4): a verdict already reached for this name@version (`verdicts`: clean 1 hour, block 6) answers with no
  *  request at all. Otherwise npm first (a name goes to OSV only once npm shows it anonymously), reading only the small
  *  latest-version document, then OSV for that one version. Only a High or Critical answer goes on to the fix lookup:
  *  the full advisory list and npm's version list, fetched together. */
+/** The version npm installs for a tag or range, from its abbreviated document (`dist-tags`, `versions`), or undefined
+ *  when the spec isn't understood. Like npm-pick-manifest: `latest` when it satisfies the range, else the highest
+ *  release that does. Handles tags, x-ranges and partials, ^, ~, comparators and ||; prereleases and hyphen ranges are
+ *  left unresolved (asked), never guessed. */
+export function resolveSpec(spec, doc) {
+  const tags = doc?.['dist-tags'], vers = doc?.versions && typeof doc.versions === 'object' ? Object.keys(doc.versions) : [];
+  const s = String(spec ?? '').trim();
+  const pick = (v) => (exactVersion(v) && vers.includes(v) ? v : undefined);
+  if (/^[a-z][\w.-]*$/i.test(s) && !/^[xX]$/.test(s) && !/^v\d/i.test(s)) return pick(tags?.[s]);
+  if (/\s-\s|-/.test(s) || s.length > 100) return undefined;
+  const P = /^(\^|~|>=|<=|>|<|=)?v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?$/;
+  const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  // Each comparator as [lo, loInclusive, hi] bounds on [major, minor, patch]; hi exclusive.
+  const comp = (c) => {
+    if (c === '' || c === '*' || /^[xX]$/.test(c)) return [[0, 0, 0], true, null];
+    const m = P.exec(c); if (!m) return null;
+    const op = m[1] || '=';
+    const parts = [m[2], m[3], m[4]].map((x) => (x === undefined || /^[xX*]$/.test(x) ? null : +x));
+    const n = parts.indexOf(null) === -1 ? 3 : parts.indexOf(null);
+    if (n === 0) return op === '<' || op === '>' ? [[0, 0, 0], true, [0, 0, 0]] : [[0, 0, 0], true, null];
+    const [M, mi = 0, pa = 0] = parts.slice(0, n);
+    const base = [M, n > 1 ? mi : 0, n > 2 ? pa : 0];
+    const next = n === 1 ? [M + 1, 0, 0] : n === 2 ? [M, mi + 1, 0] : [M, mi, pa + 1];
+    if (op === '=') return [base, true, next];
+    if (op === '>=') return [base, true, null];
+    if (op === '>') return [n === 3 ? base : next, n !== 3, null];
+    if (op === '<') return [[0, 0, 0], true, base];
+    if (op === '<=') return [[0, 0, 0], true, next];
+    if (op === '~') return [base, true, n === 1 ? [M + 1, 0, 0] : [M, mi + 1, 0]];
+    // ^: the left-most non-zero part (of those given) can't change.
+    return [base, true, M > 0 || n === 1 ? [M + 1, 0, 0] : mi > 0 || n === 2 ? [0, mi + 1, 0] : [0, 0, pa + 1]];
+  };
+  const sets = s.split('||').map((x) => x.trim().split(/\s+/).filter(Boolean).map(comp));
+  if (sets.some((set) => set.some((c) => !c))) return undefined;
+  const ok = (v) => {
+    const p = EXACT.test(v) && !v.includes('-') ? v.split('+')[0].split('.').map(Number) : null;
+    return !!p && sets.some((set) => (set.length ? set : [comp('*')]).every(([lo, inc, hi]) => (inc ? cmp(p, lo) >= 0 : cmp(p, lo) > 0) && (!hi || cmp(p, hi) < 0)));
+  };
+  if (tags?.latest && ok(tags.latest) && vers.includes(tags.latest)) return tags.latest;
+  return vers.filter(ok).sort((a, b) => cmp(a.split('+')[0].split('.').map(Number), b.split('+')[0].split('.').map(Number))).pop();
+}
+
 export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cache, verdicts, notPublic, deadline } = {}) {
   // Each request gets `per` ms, cut to what's left before `deadline` (the guard's whole budget), so the hook always
   // answers before its own timeout: a hook that's killed blocks nothing.
   const t = () => (deadline ? Math.max(1, Math.min(per, deadline - Date.now())) : per);
-  const given = spec.version && /^\d/.test(spec.version) ? spec.version : undefined;
+  // What the add names (review, 18 Dec): an exact version is checked as given; nothing is npm's `latest`; a tag
+  // (`@next`) or a range (`@1`, `@^1.2`, `@1.x`) is checked at the version npm would install, read from npm's version
+  // list. Before, a range went to OSV as written, matched nothing and was allowed silently, and a tag was judged by
+  // `latest`. A range this can't resolve is unchecked: the person is asked.
+  const given = exactVersion(spec.version) ?? undefined;
+  const tagged = !!spec.version && !given;
   // null is a clean verdict, so only undefined (no verdict) goes on to the typo entry.
   let known = verdicts?.get(spec.name, given);
   if (known === undefined) known = verdicts?.get(spec.name, '*');
@@ -602,8 +655,9 @@ export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cac
   const cached = cache?.get(spec.name);
   if (cached === 'private') return null;
   // npm's latest-version document (a few KB) says whether the name is public and what `latest` is; the full version list
-  // (up to megabytes) is read only on a block, for the fix.
+  // (up to megabytes) is read only for a tag or range, or on a block, for the fix.
   const meta = cached === 'public' && given ? { status: 200 }
+    : tagged ? await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, t())
     : await getJson(f, `${NPM}/${enc(spec.name)}/latest`, { headers: { accept: 'application/json' } }, t());
   if (meta.status === 404) {
     const np = notPublic?.(spec.name);
@@ -627,8 +681,9 @@ export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cac
     return r;
   }
   if (cached !== 'public') { cache?.set(spec.name, 'public'); cache?.save(); }
-  const version = given ?? (typeof meta.body?.version === 'string' ? meta.body.version : undefined);
-  // An unversioned add whose latest was answered in the last 6 hours: the verdict for that exact version.
+  const version = given ?? (tagged ? resolveSpec(spec.version, meta.body) : typeof meta.body?.version === 'string' ? meta.body.version : undefined);
+  if (tagged && !version) throw new Error('version unresolved');
+  // An unversioned, tagged or range add whose resolved version has a live verdict: that verdict.
   if (!given) { const k = verdicts?.get(spec.name, version); if (k !== undefined) return k; }
   // OSV's own match for this one version, as advisory ids only (querybatch): a few bytes when clean, where the full
   // answer with every advisory's text took 0.6 s more to read on a block (18 Dec, axios 1.7.2).
@@ -675,7 +730,7 @@ export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cac
 const pad = (l) => l.padEnd(11);
 
 /** Guard: PreToolUse on Bash. Returns hook JSON or null (allow silently).
- *  Time (A4, plan section 10: p95 under 300 ms): a name@version answered in the last 6 hours answers from
+ *  Time (A4, plan section 10: p95 under 300 ms): a name@version with a live verdict (clean 1 hour, block 6) answers from
  *  `verdicts.json` with no request; otherwise npm's small latest-version document, then OSV for that version, and on a
  *  High or Critical only, the fix lookup (full advisory list and version list together).
  *  On timeout it fails safe, never open: every request gets at most 2.5 s and the whole check 8 s (inside the hook's
@@ -1016,8 +1071,11 @@ export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice instal
  *  ops.service_daily (migration 0042). Ratings are counted there already (kleronic_rate). */
 export const PLUGIN_EVENTS = ['card_shown', 'record_line', 'credit_line', 'field_line', 'guard_allow', 'guard_block', 'guard_ask', 'guard_fix_taken'];
 const COUNT_CAP = 1000;
-export function tally(st, event, n = 1) {
-  if (!PLUGIN_EVENTS.includes(event) || st.countsOff) return;
+/** DO_NOT_TRACK set to 1, true or yes stops counting as well as sending (review, 18 Dec): counts kept under it would
+ *  otherwise leave from the first session that runs without it. */
+export const dntOn = (env = process.env) => /^(?:1|true|yes)$/i.test(String(env.DO_NOT_TRACK ?? '').trim());
+export function tally(st, event, n = 1, env = process.env) {
+  if (!PLUGIN_EVENTS.includes(event) || st.countsOff || dntOn(env)) return;
   st.counts[event] = Math.min(COUNT_CAP, (st.counts[event] || 0) + n);
 }
 /** A block's fix, kept as a hash for 30 minutes so the next allowed add of exactly that can count as a fix taken. */
@@ -1174,7 +1232,7 @@ export const pluginAgent = (env = process.env) => (env.CLAUDECODE === '1' ? 'kle
 export async function flushCounts({ stateDir, fetch: f = fetch, url = MCP_URL, ms = 1500, env = process.env } = {}) {
   const st = readState(stateDir);
   const counts = st.counts;
-  if (st.countsOff || env.DO_NOT_TRACK === '1' || !Object.keys(counts).length || !sessionAllowed(url)) return false;
+  if (st.countsOff || dntOn(env) || !Object.keys(counts).length || !sessionAllowed(url)) return false;
   try {
     const r = await getJson(f, new URL('/count', url).href, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json',
       'user-agent': pluginAgent(env), ...(env.KLERONIC_INTERNAL === '1' ? { 'x-kleronic-internal': '1' } : {}) }, body: JSON.stringify({ counts }) }, ms);

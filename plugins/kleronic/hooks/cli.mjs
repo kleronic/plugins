@@ -191,9 +191,12 @@ async function del(io, args) {
     else { io.out(`${pad('Kleronic')}couldn't reach Kleronic, so nothing was deleted. Run it again in a minute.`); return 1; }
   }
   const dir = stateDirOf(io.home);
+  // Turning counts off is a choice, not data: deleting everything must not turn them back on (review, 18 Dec).
+  const keepOff = readState(io.home).countsOff === true;
   for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
-  io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone. Public repos stay measured as public software, keyed, like any other.`,
+  if (keepOff) bumpState(io.home, (st) => { st.countsOff = true; });
+  io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone${keepOff ? ' (counts stay off)' : ''}. Public repos stay measured as public software, keyed, like any other.`,
     `${pad('Plugin')}still installed; \`kleronic uninstall\` shows how to remove it.`].join('\n'));
   return 0;
 }

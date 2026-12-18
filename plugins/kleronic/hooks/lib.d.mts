@@ -27,6 +27,8 @@ export function npmVisibility(names: string[], opts?: { fetch?: FetchLike; ms?: 
 export function visibilityCache(sessionId: string | undefined, stateDir?: string, now?: number): VisibilityCache;
 export const VERDICT_TTL_MS: number;
 export const MISSING_TTL_MS: number;
+export const CLEAN_TTL_MS: number;
+export function resolveSpec(spec: string, doc: unknown): string | undefined;
 export function exactVersion(v: unknown): string | null;
 export function verdictCache(sessionId: string | undefined, stateDir?: string, now?: number): VerdictCache;
 export function loadRegistryConf(dir: string, env?: Record<string, string | undefined>, home?: string): RegistryConf;
@@ -62,7 +64,8 @@ export function stateDirOf(dir?: string): string;
 export function readState(dir?: string): State;
 export function bumpState(dir: string | undefined, f: (s: State) => void): void;
 export const PLUGIN_EVENTS: PluginEvent[];
-export function tally(st: State, event: string, n?: number): void;
+export function tally(st: State, event: string, n?: number, env?: Record<string, string | undefined>): void;
+export function dntOn(env?: Record<string, string | undefined>): boolean;
 export function fixKey(name: string, version?: string | null): string;
 export function pluginAgent(env?: Record<string, string | undefined>): string;
 export function flushCounts(opts?: { stateDir?: string; fetch?: FetchLike; url?: string; ms?: number; env?: Record<string, string | undefined> }): Promise<boolean>;
