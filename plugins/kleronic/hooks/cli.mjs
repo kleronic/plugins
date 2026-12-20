@@ -8,12 +8,13 @@ import { spawn } from 'node:child_process';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fitScreen, readRecord, releasesScreen } from './history.mjs';
-import { authHeader, bumpState, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, PLUGIN_EVENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
+import { APP_LABEL, authHeader, bumpState, readAppLabels, withAppLabels, writeAppLabel, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, PLUGIN_EVENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
 import { AGE_LABEL, AGES, EARNS_NOTHING, matchPrograms, savingsNote, STAGE_LABEL, STAGES } from './credits.mjs';
 
 const pad = (l) => l.padEnd(11);
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-export const UNINSTALL = 'claude plugin uninstall kleronic@kleronic';
+/** Claude Code's own in-app command: works in the desktop app, where a shell `claude` may not be on PATH (dogfood item 6). */
+export const UNINSTALL = '/plugin uninstall kleronic@kleronic';
 
 /** Where the Worker lives: the MCP endpoint's origin. */
 export const originOf = (mcpUrl) => new URL(mcpUrl).origin;
@@ -174,7 +175,7 @@ function moments(io, [verb, type]) {
 async function sources(io) {
   const connected = readSession(io.home) ? ['github'] : [];
   const t = await tool(io, 'kleronic_connect', { action: 'status', stack: stackOf(io.cwd), connected }, authHeader(io.home, io.url));
-  io.out(t ?? `${pad('Sources')}github: ${connected.length ? 'connected' : 'kleronic login'} (Kleronic didn't answer for the rest just now)`);
+  io.out(t ? withAppLabels(t, readAppLabels(io.home)) : `${pad('Sources')}github: ${connected.length ? 'connected' : 'kleronic login'} (Kleronic didn't answer for the rest just now)`);
   return 0;
 }
 
@@ -192,6 +193,34 @@ async function sourceCmd(io, verb, args) {
   if (!t) { io.out(`${pad('Kleronic')}couldn't reach Kleronic just now. Nothing changed; try again in a minute.`); return 1; }
   const link = verb === 'connect' ? t.split('\n').find((l) => POSTHOG_CONSENT.test(l.trim()))?.trim() : undefined;
   io.out(link && io.open(link) ? `${t}\n${pad('')}(opened in your browser)` : t);
+  return 0;
+}
+
+/** `kleronic app <source> [--project <n>] [--new <name> | --use <name or app id>]`: list a connected source's projects and
+ *  your apps, or choose the app a project feeds. A new app's name is kept only on this machine (apps.json); Kleronic
+ *  stores the app's id alone, so this works for private repos. */
+async function appCmd(io, args) {
+  const [source] = args;
+  const flag = (k) => { const i = args.indexOf(`--${k}`); return i >= 0 ? args[i + 1] : undefined; };
+  const name = flag('new'), use = flag('use'), project = flag('project');
+  const usage = 'usage: kleronic app <source> [--project <n>] [--new <name> | --use <name or app id>]';
+  if (!/^[a-z]{3,16}$/.test(source ?? '') || source === 'github' || (name !== undefined && use !== undefined) || (project !== undefined && !/^[1-9][0-9]?$/.test(project))) { io.out(usage); return 1; }
+  if (name !== undefined && !APP_LABEL.test(name)) { io.out(`${pad('Kleronic')}a name is 1 to 40 letters, numbers, spaces, dots, dashes or underscores.`); return 1; }
+  const h = authHeader(io.home, io.url);
+  if (!h.authorization) { io.out(`${pad('Kleronic')}sign in first: \`kleronic login\` (GitHub, read-only). Sources belong to your sign-in.`); return 1; }
+  const labels = readAppLabels(io.home);
+  let app;
+  if (name !== undefined) app = 'new';
+  else if (use !== undefined) {
+    app = Object.entries(labels).find(([, l]) => l.toLowerCase() === use.toLowerCase())?.[0] ?? (/^[0-9a-f-]{36}$/.test(use) ? use : undefined);
+    if (!app) { io.out(`${pad('Kleronic')}no app named "${use.replace(/[^\w .-]/g, '').slice(0, 40)}" on this machine. \`kleronic app ${source}\` lists your apps by id.`); return 1; }
+  }
+  const t = await tool(io, 'kleronic_connect', { action: 'app', source, ...(app ? { app } : {}), ...(project ? { project: Number(project) } : {}) }, h);
+  if (!t) { io.out(`${pad('Kleronic')}couldn't reach Kleronic just now. Nothing changed; try again in a minute.`); return 1; }
+  // A new app's id comes back once, in the answer; its name is stored here, beside it, and never sent.
+  const id = name !== undefined ? /App id ([0-9a-f-]{36})\./.exec(t)?.[1] : undefined;
+  if (id) writeAppLabel(io.home, id, name);
+  io.out(withAppLabels(t, readAppLabels(io.home)));
   return 0;
 }
 
@@ -213,7 +242,7 @@ async function del(io, args) {
   const dir = stateDirOf(io.home);
   // Turning counts off is a choice, not data: deleting everything must not turn them back on (review, 18 Dec).
   const keepOff = readState(io.home).countsOff === true;
-  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'apps.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
   if (keepOff) bumpState(io.home, (st) => { st.countsOff = true; });
   io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone${keepOff ? ' (counts stay off)' : ''}. Public repos stay measured as public software, keyed, like any other.`,
@@ -270,6 +299,7 @@ export const HELP = `kleronic: Kleronic in your coding agent
   counts [on|off]    the usage counts sent (event totals only); turn them off
   sources            sources detected for this app and what each unlocks
   connect <source>   connect one (PostHog: its own read-only consent page)
+  app <source>       choose the app a connected source feeds (--new <name>, --use <name>)
   disconnect <source>  revoke Kleronic's access and delete what it read
   pool <source> on|off  add a source's daily totals to anonymised aggregates, or not
   credits            official startup credits for this app's stack
@@ -294,7 +324,7 @@ export async function main(argv, over = {}) {
   const [cmd, ...rest] = argv;
   // Sign-in and the session talk only to Kleronic's own endpoint (lib.mjs sessionAllowed). A KLERONIC_MCP pointing elsewhere
   // (a cloned project's settings can set it) could relay GitHub's device code and keep the founder's session.
-  if (['login', 'logout', 'sign-out', 'status', 'delete', 'connect', 'disconnect', 'pool'].includes(cmd) && !sessionAllowed(io.url)) {
+  if (['login', 'logout', 'sign-out', 'status', 'delete', 'connect', 'disconnect', 'pool', 'app'].includes(cmd) && !sessionAllowed(io.url)) {
     io.out(`${pad('Kleronic')}KLERONIC_MCP points at ${String(io.url).replace(/[^\w.:/-]/g, '').slice(0, 80)}, not Kleronic. Sign-in, status and delete run only against Kleronic's own endpoint: unset KLERONIC_MCP and run it again.`);
     return 1;
   }
@@ -308,6 +338,7 @@ export async function main(argv, over = {}) {
     case 'counts': return countsCmd(io, rest);
     case 'sources': return sources(io);
     case 'connect': case 'disconnect': case 'pool': return sourceCmd(io, cmd, rest);
+    case 'app': return appCmd(io, rest);
     case 'credits': return credits(io, rest);
     case 'fit': return fitCmd(io);
     case 'releases': return releasesCmd(io);

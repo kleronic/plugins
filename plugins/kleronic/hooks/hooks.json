@@ -8,7 +8,7 @@
     ],
     "PostToolUse": [
       { "matcher": "Bash", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/field-line.mjs\"", "timeout": 5 }] },
-      { "matcher": "mcp__.*kleronic.*__kleronic_(connect|brief|savings)", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/record-ask.mjs\"", "timeout": 5 }] }
+      { "matcher": "mcp__.*kleronic.*__kleronic_(connect|brief|savings|advise)", "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/record-ask.mjs\"", "timeout": 5 }] }
     ],
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/prompt-hint.mjs\"", "timeout": 5 }] }

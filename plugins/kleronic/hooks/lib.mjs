@@ -1009,7 +1009,7 @@ export async function sessionCard(input, opts = {}) {
     await reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: left(1500) });
   }
   bumpState(opts.stateDir, (x) => { tally(x, 'card_shown'); if (recordLines.length) tally(x, 'record_line'); if (credit) tally(x, 'credit_line'); });
-  lines.push(agentContext(Object.keys(deps), readState(opts.stateDir), dir));
+  lines.push(agentContext(Object.keys(deps), readState(opts.stateDir), dir, readAppLabels(opts.stateDir)));
   await flushed;
   return {
     systemMessage: fix.length ? `Kleronic: ${fix.length} fix${fix.length > 1 ? 'es' : ''} for ${appName} (${fix[0].split(' has ')[0]}...)${unchecked.length ? `, ${unchecked.length} unchecked` : ''}`
@@ -1038,9 +1038,29 @@ export const CATEGORIES = {
   pricing: /\b(pricing|price points?|plans?)\b/i,
 };
 
+/** Words between a decision signal and the category word, at most (dogfood 20 Dec item 7: "sign in" in a pasted reply
+ *  that also said "add" further on read as an auth choice). */
+const NEAR = 4;
+const wordAt = (text, i) => (text.slice(0, i).match(/\S+/g) ?? []).length;
+const at = (re, text) => [...text.matchAll(new RegExp(re.source, 'gi'))].map((m) => wordAt(text, m.index));
+/** A category only when a decision signal (add, choose, pick, switch, replace, migrate, "should we use", "X or Y") sits
+ *  within NEAR words of its word in the same clause. Pasted text never triggers: more than 4 lines, over 400 characters,
+ *  or a fenced or quoted block is someone else's words, not a choice being made. */
+/** Text the user didn't type (dogfood 20 Dec item 9): task notifications, agent hand-backs, tool output, system
+ *  reminders and slash-command output all arrive tagged, and agent reports read as reports. */
+const NOT_TYPED = /<\/?[a-z][a-z0-9_-]*(?:\s[^>]*)?>|\[(?:agent|subagent|task)[^\]]*\]|^\s*(?:task|agent|subagent)\b[^\n]{0,40}(?:notification|report|result|complete|finished|hand-?back)|tool[_ ]?(?:use|result)/im;
 export function matchCategory(prompt) {
-  if (!VERBS.test(prompt)) return null;
-  for (const [cat, re] of Object.entries(CATEGORIES)) if (re.test(prompt)) return cat;
+  const p = String(prompt);
+  // Precision over recall (item 10): only the user's own short message. Longer text, several lines, fenced or quoted
+  // blocks and anything carrying an agent's or the system's markers never hint; the skill still covers real decisions.
+  if (p.length > 200 || p.split('\n').filter((l) => l.trim()).length > 2 || /```|^\s*>/m.test(p) || NOT_TYPED.test(p)) return null;
+  const clauses = p.split(/[.!?;,:\n]+/);
+  for (const [cat, re] of Object.entries(CATEGORIES)) {
+    for (const c of clauses) {
+      const v = at(VERBS, c), k = at(re, c);
+      if (v.some((a) => k.some((b) => Math.abs(a - b) <= NEAR))) return cat;
+    }
+  }
   return null;
 }
 
@@ -1056,10 +1076,13 @@ export function promptHint(input, { stateDir = tmpdir(), home } = {}) {
   const file = stateFile(input?.session_id, stateDir);
   let seen = [];
   try { seen = JSON.parse(readFileSync(file, 'utf8')); } catch { seen = []; }
+  if (!Array.isArray(seen)) seen = Array.isArray(seen?.seen) ? seen.seen : [];
   if (seen.includes(cat) || cat === 'pricing') return null; // no pricing cells yet: nothing to consult
-  try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, JSON.stringify([...seen, cat])); } catch { /* fail open */ }
+  // `open`: a hint waits for a kleronic_advise call in this session (hint_followed, recordAsk), so precision is counted.
+  try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, JSON.stringify({ seen: [...seen, cat], open: true })); } catch { /* fail open */ }
+  bumpState(home, (st) => tally(st, 'hint_shown'));
   const label = cat === 'ai_sdk' ? 'AI model or SDK' : cat;
-  return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like a ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat === 'vector' ? 'vector-db' : cat === 'queue' ? 'jobs' : cat} and the stack from the Kleronic context line.` } };
+  return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like ${/^[aeiou]/i.test(label) ? 'an' : 'a'} ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat === 'vector' ? 'vector-db' : cat === 'queue' ? 'jobs' : cat} and the stack from the Kleronic context line.` } };
 }
 
 // ---------- local state (founder-plugin.md section 4): counts and ask dates only, never names or text ----------
@@ -1073,7 +1096,7 @@ export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice instal
 /** What the plugin did on this machine, as counts of these events only (A2). They leave as totals, never with a name,
  *  path, version or time finer than the day the server receives them, through kleronic-mcp's POST /count into
  *  ops.service_daily (migration 0042). Ratings are counted there already (kleronic_rate). */
-export const PLUGIN_EVENTS = ['card_shown', 'record_line', 'credit_line', 'field_line', 'guard_allow', 'guard_block', 'guard_ask', 'guard_fix_taken'];
+export const PLUGIN_EVENTS = ['card_shown', 'record_line', 'credit_line', 'field_line', 'guard_allow', 'guard_block', 'guard_ask', 'guard_fix_taken', 'hint_shown', 'hint_followed'];
 const COUNT_CAP = 1000;
 /** DO_NOT_TRACK set to 1, true or yes stops counting as well as sending (review, 18 Dec): counts kept under it would
  *  otherwise leave from the first session that runs without it. */
@@ -1137,11 +1160,37 @@ export function stackPairs(depNames, dir) {
 }
 
 /** One line the agent reads (and passes to Kleronic's tools): stack vendor slugs, ask state, ledger counts. */
-export function agentContext(depNames, st, dir) {
+export function agentContext(depNames, st, dir, labels = {}) {
   const stack = stackPairs(depNames, dir).sort();
   // Muting earned asks drops ask_state from the line: the server asks only when the caller sends it (review H3).
   const ask = st.muted?.includes('earned_ask') ? '' : ` ask_state=${JSON.stringify({ declined: st.declined, asked: st.asked })}`;
-  return `Kleronic context (pass to kleronic_* tools): stack=${JSON.stringify(stack)}${ask} ledger=${JSON.stringify({ blocks: st.blocks })}`;
+  // The founder's own names for their Kleronic apps, by short key: local only, for naming an app in an answer, never sent.
+  const names = Object.entries(labels).map(([id, l]) => [id.slice(0, 8), l]);
+  return `Kleronic context (pass to kleronic_* tools): stack=${JSON.stringify(stack)}${ask} ledger=${JSON.stringify({ blocks: st.blocks })}${names.length ? ` app_names=${JSON.stringify(Object.fromEntries(names))} (local; never pass them to a tool)` : ''}`;
+}
+
+/** The founder's names for their Kleronic apps (apps.json, {app id: name}), kept only on this machine: the store holds
+ *  the app's id alone (migration 0044). */
+const APP_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const APP_LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u;
+export function readAppLabels(dir) {
+  try {
+    const o = JSON.parse(readFileSync(join(stateDirOf(dir), 'apps.json'), 'utf8'));
+    return Object.fromEntries(Object.entries(o).filter(([id, l]) => APP_ID.test(id) && typeof l === 'string' && APP_LABEL.test(l)));
+  } catch { return {}; }
+}
+export function writeAppLabel(dir, id, label) {
+  if (!APP_ID.test(id) || !APP_LABEL.test(label)) return false;
+  const all = { ...readAppLabels(dir), [id]: label };
+  mkdirSync(stateDirOf(dir), { recursive: true });
+  writeFileSync(join(stateDirOf(dir), 'apps.json'), JSON.stringify(all), { mode: 0o600 });
+  return true;
+}
+/** An answer's `app <short key>` mentions with the founder's own name for each app beside them. */
+export function withAppLabels(text, labels) {
+  let t = text;
+  for (const [id, l] of Object.entries(labels)) t = t.split(`app ${id.slice(0, 8)}`).join(`app ${id.slice(0, 8)} (${l})`);
+  return t;
 }
 
 /** The hosted endpoint: endpoint.json (scripts/plugin/marketplace-tree.mjs --mcp-url rewrites it in a release), with
@@ -1401,6 +1450,15 @@ const r2text = (a) => [
 /** Records what the builder did with an ask (PostToolUse on Kleronic's own tools): a decline, or the date an ask was shown. */
 export function recordAsk(input, opts = {}) {
   const name = String(input?.tool_name || '');
+  if (/kleronic.*__kleronic_advise$/.test(name)) {
+    // The first kleronic_advise after a hint in the same session counts the hint as followed, once.
+    const file = stateFile(input?.session_id, opts.hintDir ?? tmpdir());
+    try {
+      const h = JSON.parse(readFileSync(file, 'utf8'));
+      if (h?.open) { writeFileSync(file, JSON.stringify({ seen: h.seen ?? [], open: false })); bumpState(opts.stateDir, (st) => tally(st, 'hint_followed')); }
+    } catch { /* no hint this session */ }
+    return null;
+  }
   if (!/kleronic.*__kleronic_(connect|brief|savings)$/.test(name)) return null;
   // The founder's two credit answers, passed by the agent to kleronic_savings: kept here as enums, so credit lines
   // stop asking and programs they rule out print nothing (F7).

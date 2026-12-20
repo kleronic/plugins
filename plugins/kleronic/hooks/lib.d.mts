@@ -10,7 +10,7 @@ export type Opts = { fetch?: FetchLike; ms?: number; budgetMs?: number; deadline
 export type State = { blocks: number; lines: number; declined: Record<string, number>; asked: Record<string, string>; quiet: boolean; muted: string[]; firstShown?: string;
   credits: import('./credits.mjs').Answers; creditsShown: Record<string, string>; creditAsked?: string;
   counts: Partial<Record<PluginEvent, number>>; fixPending: Record<string, number>; countsOff?: true };
-export type PluginEvent = 'card_shown' | 'record_line' | 'credit_line' | 'field_line' | 'guard_allow' | 'guard_block' | 'guard_ask' | 'guard_fix_taken';
+export type PluginEvent = 'card_shown' | 'record_line' | 'credit_line' | 'field_line' | 'guard_allow' | 'guard_block' | 'guard_ask' | 'guard_fix_taken' | 'hint_shown' | 'hint_followed';
 export type HookOut = { hookSpecificOutput?: Record<string, any>; systemMessage?: string; ms?: number } | null;
 export type HookInput = { tool_name?: string; tool_input?: { command?: string; action?: string; source?: string; stage?: string; age?: string }; tool_response?: any; cwd?: string; prompt?: string; session_id?: string };
 
@@ -70,11 +70,15 @@ export function fixKey(name: string, version?: string | null): string;
 export function pluginAgent(env?: Record<string, string | undefined>): string;
 export function flushCounts(opts?: { stateDir?: string; fetch?: FetchLike; url?: string; ms?: number; env?: Record<string, string | undefined> }): Promise<boolean>;
 export function choices(): Record<string, string>;
-export function agentContext(depNames: string[], st: State, dir?: string): string;
+export function agentContext(depNames: string[], st: State, dir?: string, labels?: Record<string, string>): string;
+export const APP_LABEL: RegExp;
+export function readAppLabels(dir?: string): Record<string, string>;
+export function writeAppLabel(dir: string | undefined, id: string, label: string): boolean;
+export function withAppLabels(text: string, labels: Record<string, string>): string;
 export function hostingPairs(dir: string): string[];
 export function stackPairs(depNames: string[], dir?: string): string[];
 export function fieldLine(input: HookInput, opts?: Opts): Promise<HookOut>;
-export function recordAsk(input: HookInput, opts?: { stateDir?: string; now?: number }): HookOut;
+export function recordAsk(input: HookInput, opts?: { stateDir?: string; now?: number; hintDir?: string }): HookOut;
 export const MOMENTS: string[];
 export const MOMENT_WHAT: Record<string, string>;
 export function endpointUrl(env?: Record<string, string | undefined>): string;
