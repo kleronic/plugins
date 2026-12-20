@@ -46,9 +46,12 @@ export function stackOf(cwd) {
   return stackPairs(Object.keys(deps), cwd).sort();
 }
 
-/** Opens GitHub's device page in the browser where there is one; never a shell, only GitHub URLs. */
+/** PostHog's own consent page, as kleronic_connect start returns it (apps/mcp/src/connect.ts). */
+export const POSTHOG_CONSENT = /^https:\/\/oauth\.posthog\.com\/oauth\/authorize\/\?[A-Za-z0-9%._~&=+-]+$/;
+
+/** Opens GitHub's device page or PostHog's consent page in the browser where there is one; never a shell, only those URLs. */
 export function openBrowser(url, env = process.env, platform = process.platform) {
-  if (!/^https:\/\/github\.com\/[A-Za-z0-9/_-]*$/.test(url) || env.KLERONIC_NO_BROWSER || env.CI) return false;
+  if (!(/^https:\/\/github\.com\/[A-Za-z0-9/_-]*$/.test(url) || POSTHOG_CONSENT.test(url)) || env.KLERONIC_NO_BROWSER || env.CI) return false;
   if (platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return false;
   const [cmd, args] = platform === 'darwin' ? ['open', [url]] : platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]] : ['xdg-open', [url]];
   try { const p = spawn(cmd, args, { detached: true, stdio: 'ignore' }); p.on('error', () => {}); p.unref(); return true; } catch { return false; }
@@ -175,6 +178,23 @@ async function sources(io) {
   return 0;
 }
 
+/** Connected sources (signed in): `connect <source>` opens the source's own read-only consent; `disconnect <source>`
+ *  revokes Kleronic's access and deletes everything read from it; `pool <source> on|off` is the founder's pooling choice. */
+async function sourceCmd(io, verb, args) {
+  const [source, choice] = args;
+  if (!/^[a-z]{3,16}$/.test(source ?? '') || source === 'github' || (verb === 'pool' && !['on', 'off'].includes(choice))) {
+    io.out(verb === 'pool' ? 'usage: kleronic pool <source> on|off' : `usage: kleronic ${verb} <source>   (GitHub: kleronic login and kleronic logout)`); return 1;
+  }
+  const h = authHeader(io.home, io.url);
+  if (!h.authorization) { io.out(`${pad('Kleronic')}sign in first: \`kleronic login\` (GitHub, read-only). Sources belong to your sign-in.`); return 1; }
+  const action = verb === 'connect' ? 'start' : verb;
+  const t = await tool(io, 'kleronic_connect', { action, source, ...(verb === 'pool' ? { pool: choice === 'on' } : {}) }, h);
+  if (!t) { io.out(`${pad('Kleronic')}couldn't reach Kleronic just now. Nothing changed; try again in a minute.`); return 1; }
+  const link = verb === 'connect' ? t.split('\n').find((l) => POSTHOG_CONSENT.test(l.trim()))?.trim() : undefined;
+  io.out(link && io.open(link) ? `${t}\n${pad('')}(opened in your browser)` : t);
+  return 0;
+}
+
 /** Removes everything Kleronic holds for the founder (server first, then this machine). Asks first unless --yes. */
 async function del(io, args) {
   if (!args.includes('--yes') && !(await io.confirm('Delete everything Kleronic holds for you, and its files on this machine? [y/N] '))) {
@@ -249,6 +269,9 @@ export const HELP = `kleronic: Kleronic in your coding agent
   moments            list moments; mute or restore one
   counts [on|off]    the usage counts sent (event totals only); turn them off
   sources            sources detected for this app and what each unlocks
+  connect <source>   connect one (PostHog: its own read-only consent page)
+  disconnect <source>  revoke Kleronic's access and delete what it read
+  pool <source> on|off  add a source's daily totals to anonymised aggregates, or not
   credits            official startup credits for this app's stack
   fit                your repo's agents and how their changes held up (local git)
   releases           each tag's agents and package changes (local git)
@@ -271,7 +294,7 @@ export async function main(argv, over = {}) {
   const [cmd, ...rest] = argv;
   // Sign-in and the session talk only to Kleronic's own endpoint (lib.mjs sessionAllowed). A KLERONIC_MCP pointing elsewhere
   // (a cloned project's settings can set it) could relay GitHub's device code and keep the founder's session.
-  if (['login', 'logout', 'sign-out', 'status', 'delete'].includes(cmd) && !sessionAllowed(io.url)) {
+  if (['login', 'logout', 'sign-out', 'status', 'delete', 'connect', 'disconnect', 'pool'].includes(cmd) && !sessionAllowed(io.url)) {
     io.out(`${pad('Kleronic')}KLERONIC_MCP points at ${String(io.url).replace(/[^\w.:/-]/g, '').slice(0, 80)}, not Kleronic. Sign-in, status and delete run only against Kleronic's own endpoint: unset KLERONIC_MCP and run it again.`);
     return 1;
   }
@@ -284,6 +307,7 @@ export async function main(argv, over = {}) {
     case 'moments': return moments(io, rest);
     case 'counts': return countsCmd(io, rest);
     case 'sources': return sources(io);
+    case 'connect': case 'disconnect': case 'pool': return sourceCmd(io, cmd, rest);
     case 'credits': return credits(io, rest);
     case 'fit': return fitCmd(io);
     case 'releases': return releasesCmd(io);
