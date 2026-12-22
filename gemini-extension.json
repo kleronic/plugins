@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "Kleronic advisor: what coding agents picked, kept and replaced in public repos. Read-only.",
   "mcpServers": { "kleronic": { "httpUrl": "https://mcp.kleronic.com/mcp" } }
 }

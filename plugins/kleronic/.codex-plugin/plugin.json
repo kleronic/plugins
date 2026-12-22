@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.16",
+  "version": "0.2.17",
   "description": "Kleronic: an install guard for your coding agent, and what agents picked, kept and replaced in public repos at every stack choice. Read-only; never writes to your accounts.",
   "author": {
     "name": "Kleronic"

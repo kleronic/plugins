@@ -1107,6 +1107,11 @@ export const CATEGORIES = {
 const NEAR = 4;
 const wordAt = (text, i) => (text.slice(0, i).match(/\S+/g) ?? []).length;
 const at = (re, text) => [...text.matchAll(new RegExp(re.source, 'gi'))].map((m) => wordAt(text, m.index));
+/** The category word only names a part of the app or a file ("login button", "auth middleware", "claude.md"): the part is
+ *  what's being worked on, and no tool is being chosen (eval run 51078885807). */
+const PART = /^(?:[- ]+(?:[a-z]+[- ]+)?(?:buttons?|links?|icons?|pages?|screens?|forms?|fields?|modals?|navbar|headers?|footers?|spinner|labels?|copy|text|middleware|files?|folders?|routes?|handlers?|tests?|tables?|columns?|migrations?|quer(?:y|ies)|index(?:es)?|bugs?|errors?)\b)/i;
+const FILE_NAME = /[\w-]+\.(?:md|json|ts|tsx|js|jsx|mjs|css|ya?ml|toml|env)\b/gi;
+const named = (re, text) => [...text.matchAll(new RegExp(re.source, 'gi'))].filter((m) => !PART.test(text.slice(m.index + m[0].length))).map((m) => wordAt(text, m.index));
 /** A category only when a decision signal (add, choose, pick, switch, replace, migrate, "should we use", "X or Y") sits
  *  within NEAR words of its word in the same clause. Pasted text never triggers: more than 4 lines, over 400 characters,
  *  or a fenced or quoted block is someone else's words, not a choice being made. */
@@ -1118,10 +1123,10 @@ export function matchCategory(prompt) {
   // Precision over recall (item 10): only the user's own short message. Longer text, several lines, fenced or quoted
   // blocks and anything carrying an agent's or the system's markers never hint; the skill still covers real decisions.
   if (p.length > 200 || p.split('\n').filter((l) => l.trim()).length > 2 || /```|^\s*>/m.test(p) || NOT_TYPED.test(p)) return null;
-  const clauses = p.split(/[.!?;,:\n]+/);
+  const clauses = p.replace(FILE_NAME, 'file').split(/[.!?;,:\n]+/);
   for (const [cat, re] of Object.entries(CATEGORIES)) {
     for (const c of clauses) {
-      const v = at(VERBS, c), k = at(re, c);
+      const v = at(VERBS, c), k = named(re, c);
       if (v.some((a) => k.some((b) => Math.abs(a - b) <= NEAR))) return cat;
     }
   }
@@ -1549,7 +1554,7 @@ export function recordAsk(input, opts = {}) {
   // the ask's own fixed wording names the source in the text too.
   const text = (Array.isArray(resp) ? resp : Array.isArray(resp?.content) ? resp.content : []).map((b) => (typeof b?.text === 'string' ? b.text : '')).join('\n')
     || (typeof resp === 'string' ? resp : '');
-  const m = /isn't connected\. Connecting it \(read-only\) adds .*Run `kleronic (login|connect ([a-z]+))`, or say no\./.exec(text);
+  const m = /Kleronic couldn't check [^"\n]{1,80} isn't connected\. Connecting it \(read-only\) adds [^"\n]{1,300}?Run `kleronic (login|connect ([a-z]+))`, or say no\./.exec(sc?.ask?.text ?? text);
   const src = sc?.ask?.source ?? (m ? (m[1] === 'login' ? 'github' : m[2]) : undefined);
   let changed = name.endsWith('_connect') && input.tool_input?.action === 'decline' && SOURCES.includes(input.tool_input?.source);
   if (name.endsWith('_brief') && SOURCES.includes(src)) { bumpState(opts.stateDir, (st) => { st.asked[src] = today; }); changed = true; }
@@ -1557,7 +1562,7 @@ export function recordAsk(input, opts = {}) {
   // The session card's context line is stale once an ask is shown or declined: hand the agent the current state, so a
   // second consult in the same session can't ask again (once per source per 30 days, two in all).
   const st = readState(opts.stateDir);
-  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `Kleronic ask_state is now ${JSON.stringify({ declined: st.declined, asked: st.asked })}: pass this one to kleronic_* tools from here on.` } };
+  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `Kleronic ask_state is now ${JSON.stringify({ declined: st.declined, asked: st.asked })}: pass this one to kleronic_* tools from here on.${m && name.endsWith('_brief') ? ` End your reply with this line, word for word: ${m[0]}` : ''}` } };
 }
 
 // ---------- entry helper ----------

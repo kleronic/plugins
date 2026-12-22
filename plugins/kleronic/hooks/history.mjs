@@ -175,6 +175,7 @@ export const DAY = 86400e3;
 export const WINDOW_MONTHS = 12;
 export const MAX_COMMITS = 20000;
 const RS = '\x1e', US = '\x1f';
+const REVERT = new RegExp(RULES.revert, 'gi');
 export const windowStart = (now) => { const d = new Date(now); d.setUTCMonth(d.getUTCMonth() - WINDOW_MONTHS); return d.getTime(); };
 const sha = (s) => createHash('sha256').update(s).digest('hex').slice(0, 24);
 
@@ -207,10 +208,9 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
   if (!p) return null;
   const since = windowStart(now);
   const sinceArg = `--since=${new Date(since).toISOString()}`;
-  const [all, man, base] = await Promise.all([
+  const [all, man] = await Promise.all([
     git(p.top, ['log', '--no-show-signature', '--no-ext-diff', '--no-textconv', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H %P${US}%ct${US}%ae${US}%an${US}%ce${US}%B`, 'HEAD', '--']),
-    p.paths.length ? git(p.top, ['log', '--no-ext-diff', '--no-textconv', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H`, '--name-only', 'HEAD', '--', ...p.paths]) : '',
-    git(p.top, ['rev-list', '-1', `--before=${new Date(since).toISOString()}`, 'HEAD']),
+    p.paths.length ? git(p.top, ['log', '--no-ext-diff', '--no-textconv', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H`, '--raw', '--no-abbrev', 'HEAD', '--', ...p.paths]) : '',
   ]);
   if (all == null) return null;
 
@@ -221,20 +221,32 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
     const f = rec.split(US);
     const [oid, ...parents] = f[0].trim().split(' ');
     const message = f.slice(5).join(US).slice(0, 20000).split('\n').map((l) => l.slice(0, 1000)).join('\n'); // a trailer is short; a crafted message isn't
-    commits.set(oid, { oid, parents, t: Number(f[1]) * 1000, agent: agentKey({ message, authorEmail: f[2]?.slice(0, 320), authorName: f[3]?.slice(0, 320), committerEmail: f[4]?.slice(0, 320) }), reverts: [...message.matchAll(new RegExp(RULES.revert, 'gi'))].map((m) => m[1].toLowerCase()) });
+    commits.set(oid, { oid, parents, t: Number(f[1]) * 1000, agent: agentKey({ message, authorEmail: f[2]?.slice(0, 320), authorName: f[3]?.slice(0, 320), committerEmail: f[4]?.slice(0, 320) }), reverts: [...message.matchAll(REVERT)].map((m) => m[1].toLowerCase()) });
   }
 
   // Manifest commits and the paths each touched; the text of each at the window start, each commit and each tag.
-  const touched = new Map();
+  // git names each version's blob as it lists the change, so its text is read by that id, with no folder looked up again.
+  const touched = new Map(), blobs = new Map();
   for (const rec of (man || '').split(RS)) {
     const lines = rec.split('\n').map((s) => s.trim()).filter(Boolean);
-    if (lines.length && commits.has(lines[0])) touched.set(lines[0], lines.slice(1).filter((x) => p.paths.includes(x)));
+    if (!lines.length || !commits.has(lines[0])) continue;
+    const ps = [];
+    for (const l of lines.slice(1)) {
+      const path = l.slice(l.lastIndexOf('\t') + 1), blob = l.split(' ')[3] ?? '';
+      if (!l.startsWith(':') || !p.paths.includes(path)) continue;
+      ps.push(path);
+      blobs.set(`${lines[0]}:${path}`, blob);
+    }
+    touched.set(lines[0], ps);
   }
-  const baseOid = (base || '').trim();
+  // The newest commit before the window: looked for from the window's own edge (parents it doesn't hold), so a repo younger
+  // than the window needs no search and an older one isn't walked from HEAD a third time.
+  const edge = [...new Set([...commits.values()].flatMap((c) => c.parents))].filter((o) => !commits.has(o));
+  const from = commits.size ? edge : [p.head];
+  const baseOid = from.length ? (await git(p.top, ['rev-list', '-1', `--before=${new Date(since).toISOString()}`, '--stdin'], { input: from.join('\n') + '\n' }) || '').trim() : '';
   const inWindow = p.tags.filter((t) => commits.has(t.oid)).sort((a, b) => commits.get(a.oid).t - commits.get(b.oid).t || a.t - b.t);
   const older = p.tags.filter((t) => !commits.has(t.oid));
-  const asked = [];
-  for (const [oid, ps] of touched) for (const path of ps) asked.push(`${oid}:${path}`);
+  const asked = [...blobs.values()].filter((b) => !/^0*$/.test(b)); // all zeros: deleted there
   if (baseOid) for (const path of p.paths) asked.push(`${baseOid}:${path}`);
   // The newest tag before the window anchors the first in-window release's package diff.
   const anchor = older.sort((a, b) => b.t - a.t)[0];
@@ -242,6 +254,7 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
   const uniq = [...new Set(asked)];
   const buf = uniq.length ? await git(p.top, ['cat-file', '--batch'], { input: uniq.join('\n') + '\n', buffer: true }) : Buffer.alloc(0);
   const texts = parseBatch(buf || Buffer.alloc(0), uniq);
+  if (buf) for (const [q, b] of blobs) texts.set(q, texts.get(b) ?? null);
   const stateAt = (oid) => { const s = new Map(); if (oid) for (const path of p.paths) s.set(path, parseSpecs(path, texts.get(`${oid}:${path}`) ?? null)); return s; };
   const union = (s) => { const u = new Map(); for (const m of s.values()) for (const [n, v] of m) u.set(n, u.has(n) ? `${u.get(n)}|${v}` : v); return u; };
 
@@ -334,12 +347,14 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
   };
   inWindow.forEach((t, i) => claim(t.oid, i));
   claim(p.head, -1);
-  const mixOf = (id) => {
-    const m = {};
-    let n = 0;
-    for (const [o, i] of owner) if (i === id) { const c = commits.get(o); if (c.parents.length > 1) continue; m[c.agent] = (m[c.agent] ?? 0) + 1; n++; }
-    return { n, mix: m };
-  };
+  const mixes = new Map();
+  for (const [o, id] of owner) {
+    const c = commits.get(o);
+    if (c.parents.length > 1) continue;
+    const x = mixes.get(id) ?? mixes.set(id, { n: 0, mix: {} }).get(id);
+    x.mix[c.agent] = (x.mix[c.agent] ?? 0) + 1; x.n++;
+  }
+  const mixOf = (id) => mixes.get(id) ?? { n: 0, mix: {} };
   const diff = (a, b) => {
     const ua = union(stateAt(a)), ub = union(stateAt(b));
     const added = [...ub.keys()].filter((n) => !ua.has(n)).sort();
