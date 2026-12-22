@@ -10,14 +10,14 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, posix } from 'node:path';
+import { basename, posix, win32 } from 'node:path';
 
 /** Exact names only: the desktop app's own window process is `Claude.exe`, which isn't Claude Code. */
 const NAMES = { win32: ['claude.exe', 'claude.cmd'], other: ['claude'] };
 const namesFor = (platform) => (platform === 'win32' ? NAMES.win32 : NAMES.other);
 
 /** The ancestors of `pid`, nearest first, as { pid, exe }. */
-export function ancestors(pid, platform, run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }), read = readFileSync, link = readlinkSync) {
+export function ancestors(pid, platform, run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, cwd: homedir() }), read = readFileSync, link = readlinkSync) {
   const out = [];
   let p = Number(pid);
   for (let i = 0; i < 16 && p > 1; i++) {
@@ -47,7 +47,7 @@ export function candidates({ env = process.env, platform = process.platform, hom
   const names = namesFor(platform);
   const sep = platform === 'win32' ? ';' : ':';
   const j = (...p) => (platform === 'win32' ? p.join('\\') : posix.join(...p));
-  const fromPath = String(env.PATH ?? env.Path ?? '').split(sep).filter(Boolean).flatMap((d) => names.map((n) => j(d, n)));
+  const fromPath = String(env.PATH ?? env.Path ?? '').split(sep).filter((d) => (platform === 'win32' ? win32 : posix).isAbsolute(d)).flatMap((d) => names.map((n) => j(d, n)));
   const fromChain = (chain ?? ancestors(pid, platform)).map((a) => a.exe).filter((e) => names.includes(basename(e.replace(/\\/g, '/'))));
   const known = platform === 'win32'
     ? [j(home, '.local', 'bin', 'claude.exe'), ...(env.APPDATA ? [j(env.APPDATA, 'npm', 'claude.cmd')] : [])]
@@ -55,7 +55,7 @@ export function candidates({ env = process.env, platform = process.platform, hom
   return [...new Set([...fromPath, ...fromChain, ...(env.CLAUDE_CODE_EXECPATH ? [env.CLAUDE_CODE_EXECPATH] : []), ...known])];
 }
 
-const exec = (exe, args) => execFileSync(exe, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 120000, ...(/\.cmd$/i.test(exe) ? { shell: true } : {}) });
+const exec = (exe, args) => execFileSync(exe, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 120000, cwd: homedir(), ...(/\.cmd$/i.test(exe) ? { shell: true } : {}) });
 
 /** The first candidate that exists and says it is Claude Code, or null. */
 export function findClaude(o = {}, exists = existsSync, run = exec) {

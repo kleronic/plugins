@@ -4,8 +4,11 @@
 // What it sends: `login` sends nothing of the machine's to Kleronic; GitHub's device flow runs through kleronic-mcp, which
 // keys the numeric IDs of the founder's public repos and drops the GitHub token. The first-minutes card and `sources`
 // send the stack as category:vendor pairs, as every consult does. Everything else is local, or the session alone.
+import { readJson } from './safe.mjs';
+import { sendsMarkdown } from './sends.mjs';
 import { spawn } from 'node:child_process';
-import { readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readdirSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fitScreen, readRecord, releasesScreen } from './history.mjs';
 import { APP_LABEL, authHeader, bumpState, readAppLabels, withAppLabels, writeAppLabel, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, PLUGIN_EVENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
@@ -42,20 +45,21 @@ async function tool(io, name, args, headers = {}) {
 
 /** The stack pairs of the app in cwd, as the session card's context line has them (taxonomy pairs only, hosting from config files). */
 export function stackOf(cwd) {
-  let deps = {};
-  try { const pj = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return []; }
+  const pj = readJson(join(cwd, 'package.json'));
+  if (!pj) return [];
+  const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
   return stackPairs(Object.keys(deps), cwd).sort();
 }
 
-/** PostHog's own consent page, as kleronic_connect start returns it (apps/mcp/src/connect.ts). */
-export const POSTHOG_CONSENT = /^https:\/\/oauth\.posthog\.com\/oauth\/authorize\/\?[A-Za-z0-9%._~&=+-]+$/;
+/** Kleronic's own confirm page, as kleronic_connect returns it for a connect or for pooling (apps/mcp/src/confirm.ts). */
+export const CONFIRM_LINK = /^https:\/\/(kleronic-mcp\.kleronic\.workers\.dev|mcp\.kleronic\.com)\/confirm\?t=[A-Za-z0-9_-]{43}$/;
 
-/** Opens GitHub's device page or PostHog's consent page in the browser where there is one; never a shell, only those URLs. */
+/** Opens GitHub's device page or Kleronic's confirm page in the browser where there is one; never a shell, only those URLs. */
 export function openBrowser(url, env = process.env, platform = process.platform) {
-  if (!(/^https:\/\/github\.com\/[A-Za-z0-9/_-]*$/.test(url) || POSTHOG_CONSENT.test(url)) || env.KLERONIC_NO_BROWSER || env.CI) return false;
+  if (!(/^https:\/\/github\.com\/[A-Za-z0-9/_-]*$/.test(url) || CONFIRM_LINK.test(url)) || env.KLERONIC_NO_BROWSER || env.CI) return false;
   if (platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) return false;
   const [cmd, args] = platform === 'darwin' ? ['open', [url]] : platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]] : ['xdg-open', [url]];
-  try { const p = spawn(cmd, args, { detached: true, stdio: 'ignore' }); p.on('error', () => {}); p.unref(); return true; } catch { return false; }
+  try { const p = spawn(cmd, args, { detached: true, stdio: 'ignore', cwd: homedir() }); p.on('error', () => {}); p.unref(); return true; } catch { return false; }
 }
 
 // ---------- commands ----------
@@ -129,7 +133,7 @@ async function status(io) {
     `${pad('Moments')}${MOMENTS.map((m) => `${m} ${st.muted.includes(m) ? 'muted' : 'on'}`).join(' · ')}`,
     `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs (never muted)`,
     `${pad('Counts')}${st.countsOff ? 'off' : 'on'} · \`kleronic counts\` shows exactly what's sent`,
-    `${pad('Sent')}package names and versions, usage counts. No code, no chats.`,
+    `${pad('Sent')}package names and versions, usage counts. No code, no chats. Full list: kleronic sends`,
   ].join('\n'));
   return 0;
 }
@@ -179,8 +183,9 @@ async function sources(io) {
   return 0;
 }
 
-/** Connected sources (signed in): `connect <source>` opens the source's own read-only consent; `disconnect <source>`
- *  revokes Kleronic's access and deletes everything read from it; `pool <source> on|off` is the founder's pooling choice. */
+/** Connected sources (signed in): `connect <source>` opens Kleronic's confirm page, then the source's own read-only consent;
+ *  `disconnect <source>` revokes Kleronic's access and deletes everything read from it; `pool <source> off` stops pooling at
+ *  once, and `on` opens the page where the person decides (an agent can run this command, so it can't be the yes). */
 async function sourceCmd(io, verb, args) {
   const [source, choice] = args;
   if (!/^[a-z]{3,16}$/.test(source ?? '') || source === 'github' || (verb === 'pool' && !['on', 'off'].includes(choice))) {
@@ -191,7 +196,7 @@ async function sourceCmd(io, verb, args) {
   const action = verb === 'connect' ? 'start' : verb;
   const t = await tool(io, 'kleronic_connect', { action, source, ...(verb === 'pool' ? { pool: choice === 'on' } : {}) }, h);
   if (!t) { io.out(`${pad('Kleronic')}couldn't reach Kleronic just now. Nothing changed; try again in a minute.`); return 1; }
-  const link = verb === 'connect' ? t.split('\n').find((l) => POSTHOG_CONSENT.test(l.trim()))?.trim() : undefined;
+  const link = t.split('\n').find((l) => CONFIRM_LINK.test(l.trim()))?.trim();
   io.out(link && io.open(link) ? `${t}\n${pad('')}(opened in your browser)` : t);
   return 0;
 }
@@ -242,7 +247,7 @@ async function del(io, args) {
   const dir = stateDirOf(io.home);
   // Turning counts off is a choice, not data: deleting everything must not turn them back on (review, 18 Dec).
   const keepOff = readState(io.home).countsOff === true;
-  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'apps.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'osv-down.json', 'apps.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
   if (keepOff) bumpState(io.home, (st) => { st.countsOff = true; });
   io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone${keepOff ? ' (counts stay off)' : ''}. Public repos stay measured as public software, keyed, like any other.`,
@@ -266,7 +271,7 @@ async function credits(io, args) {
   if (verb === 'applied' || verb === 'received') {
     if (!creditPrograms().some((p) => p.id === id)) { io.out(`usage: kleronic credits ${verb} <program id from \`kleronic credits\`>`); return 1; }
     const h = authHeader(io.home, io.url);
-    if (!h.authorization) { io.out(`${pad('Credits')}noted. Sign in (\`kleronic login\`) to keep a running total of credits found on kleronic.com/me.`); return 0; }
+    if (!h.authorization) { io.out(`${pad('Credits')}noted. Sign in (\`kleronic login\`) to have it counted for your account.`); return 0; }
     const t = await tool(io, 'kleronic_rate', { moment: verb === 'applied' ? 'credit_applied' : 'credit_received' }, h);
     io.out(t ? `${pad('Credits')}recorded: ${verb} for ${id}.` : `${pad('Credits')}couldn't reach Kleronic; run it again in a minute.`);
     return t ? 0 : 1;
@@ -297,11 +302,12 @@ export const HELP = `kleronic: Kleronic in your coding agent
   quiet on|off       only the guard speaks
   moments            list moments; mute or restore one
   counts [on|off]    the usage counts sent (event totals only); turn them off
+  sends              everything the plugin sends, to whom, and how to stop it
   sources            sources detected for this app and what each unlocks
-  connect <source>   connect one (PostHog: its own read-only consent page)
+  connect <source>   connect one: check the code on Kleronic's page, then its own consent
   app <source>       choose the app a connected source feeds (--new <name>, --use <name>)
   disconnect <source>  revoke Kleronic's access and delete what it read
-  pool <source> on|off  add a source's daily totals to anonymised aggregates, or not
+  pool <source> on|off  pool a source's daily totals in aggregates: on opens a page you confirm
   credits            official startup credits for this app's stack
   fit                your repo's agents and how their changes held up (local git)
   releases           each tag's agents and package changes (local git)
@@ -336,6 +342,7 @@ export async function main(argv, over = {}) {
     case 'quiet': return quiet(io, rest);
     case 'moments': return moments(io, rest);
     case 'counts': return countsCmd(io, rest);
+    case 'sends': io.out(sendsMarkdown().replace(/\*\*/g, '')); return 0;
     case 'sources': return sources(io);
     case 'connect': case 'disconnect': case 'pool': return sourceCmd(io, cmd, rest);
     case 'app': return appCmd(io, rest);

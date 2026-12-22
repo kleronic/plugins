@@ -5,94 +5,22 @@
 // versions only. Never the prompt, file paths, file contents, app or repo name, git
 // remotes or private-registry names. apps/plugin/test/canary.test.ts enforces it.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync, statSync } from 'node:fs';
-import { join, resolve, dirname } from 'node:path';
+import { readdirSync, readFileSync, realpathSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync, statSync } from 'node:fs';
+import { join, resolve, dirname, relative } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { lockVersions } from './lockfiles.mjs';
+import { findLockfile, lockPublic, lockVersions, registrySpec } from './lockfiles.mjs';
 import { cleanAnswers, creditLines, matchPrograms, programProblems } from './credits.mjs';
 
 export { findLockfile, lockVersions, jsonc, LOCKFILES } from './lockfiles.mjs';
 import { cardLines, localRecord } from './history.mjs';
-
-export const NPM = 'https://registry.npmjs.org';
-export const OSV = 'https://api.osv.dev/v1';
-/** The public npm registry and the public mirrors that only copy it (npmmirror, formerly taobao): a name resolved
- *  from one of them is on public npm too, so its project still gets advisories (review M5). A corporate proxy or
- *  Artifactory remote can also hold private packages, so it never counts as public. */
-const PUBLIC_NPM = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com|npmmirror\.com|npm\.taobao\.org)\/?$/;
-
-// ---------- install command parsing ----------
-
-const INSTALLERS = [
-  // [regex on a single command segment, index of first package token]
-  /^(?:npm|cnpm)\s+(?:i|install|add)\b/,
-  /^pnpm\s+(?:add|install|i)\b/,
-  /^yarn\s+(?:global\s+)?add\b/,
-  /^bun\s+(?:add|install|i)\b/,
-  /^npx\s+(?:--yes\s+|-y\s+)?expo\s+install\b/,
-];
-
-/** Flags whose next token is a value, not a package: workspace selectors name local packages (npm -w, pnpm --filter),
- *  and the rest take paths, tags or URLs. pnpm's -w is --workspace-root and takes none. */
-const VALUE_FLAGS = new Set(['--workspace', '--filter', '-F', '--dir', '-C', '--prefix', '--cwd', '--tag', '--registry', '--save-prefix', '--config', '--global-dir', '--modules-folder', '--cache-folder']);
-const PUBLIC_REG_ARG = PUBLIC_NPM;
-const MANAGERS = new Set(['npm', 'cnpm', 'pnpm', 'yarn', 'bun']);
-
-/** Moves flags written before the verb (`pnpm --filter web add x`, `npm --prefix app i x`, `pnpm -C app add x`) and
- *  yarn's `workspace <name>` out of the way, so the verb sits right after the manager and those flags are read as
- *  flags after it (review M2). */
-function verbFirst(seg) {
-  const t = seg.split(/\s+/);
-  if (!MANAGERS.has(t[0])) return seg;
-  const lead = [];
-  let i = 1;
-  for (; i < t.length; i++) {
-    if (t[0] === 'yarn' && t[i] === 'workspace' && t[i + 1]) { i++; continue; }
-    if (!t[i].startsWith('-')) break;
-    lead.push(t[i]);
-    if (!t[i].includes('=') && (VALUE_FLAGS.has(t[i]) || /^--@[^:\s]+:registry$/.test(t[i]) || (/^c?npm$/.test(t[0]) && t[i] === '-w')) && t[i + 1] !== undefined) lead.push(t[++i]);
-  }
-  return lead.length || i > 1 ? [t[0], ...t.slice(i), ...lead].join(' ') : seg;
-}
-
-/** Package specs named in a shell command's install segments. A segment that installs from a registry other than the
- *  public one (--registry, --@scope:registry) is skipped whole: every name in it may be private. Specs with a protocol
- *  or path after the name (workspace:, npm: aliases, git, file, link, URLs) aren't registry packages and are skipped. */
-export function parseInstall(command) {
-  const out = [];
-  for (const raw of String(command).split(/&&|\|\||;|\|/)) {
-    const seg = verbFirst(raw.trim().replace(/^(?:sudo\s+)?/, ''));
-    const m = INSTALLERS.map((r) => seg.match(r)).find(Boolean);
-    if (!m) continue;
-    const rest = seg.slice(m[0].length).trim().split(/\s+/).filter(Boolean).map((t) => t.replace(/^['"]|['"]$/g, ''));
-    const reg = rest.flatMap((t, i) => (/^--(?:@[^:=\s]+:)?registry$/.test(t) ? [rest[i + 1]] : /^--(?:@[^:=\s]+:)?registry=/.test(t) ? [t.slice(t.indexOf('=') + 1)] : []));
-    if (reg.some((u) => !PUBLIC_REG_ARG.test(String(u)))) continue;
-    const npmLike = /^(?:npm|cnpm)\b/.test(seg);
-    for (let i = 0; i < rest.length; i++) {
-      const tok = rest[i];
-      if (tok.startsWith('-')) {
-        if (!tok.includes('=') && (VALUE_FLAGS.has(tok) || /^--@[^:\s]+:registry$/.test(tok) || (npmLike && tok === '-w'))) i++;
-        continue;
-      }
-      // An alias (`react@npm:other@1`) installs the package after `npm:`: that one is checked (review, 18 Dec).
-      const alias = /^(?:@[^/@\s]+\/)?[^@\s/]+@npm:(.+)$/.exec(tok);
-      if (alias) { const t = splitSpec(alias[1]); if (t) out.push(t); continue; }
-      if (/^(?:\.|\/|~|file:|link:|git\+|git:|github:|https?:|workspace:)/.test(tok) || tok.includes('/') && !tok.startsWith('@')) continue;
-      const spec = splitSpec(tok);
-      if (spec && !(spec.version && /[:/]/.test(spec.version))) out.push(spec);
-    }
-  }
-  return out;
-}
-
-export function splitSpec(tok) {
-  const at = tok.lastIndexOf('@');
-  const name = at > 0 ? tok.slice(0, at) : tok;
-  const version = at > 0 ? tok.slice(at + 1) : undefined;
-  if (!/^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name)) return null;
-  return version ? { name, version } : { name };
-}
+import { checkAll, classify, enc, EXACT, exactVersion, findFix, fixWhy, getJson, isName, NPM, OSV, pool, resolveSpec, sayName, sayText, sayVersion, sevName } from './advisories.mjs';
+import { isPublicName } from './public-names.mjs';
+import { npmProjects, projectTool, registryAnswers, registryLines, settingsOf, shellSets } from './registry-of.mjs';
+import { alternatives, CONFIG_MAX, program, readJson, readPlain, real, refused, there, wild } from './safe.mjs';
+import { GIT_ROOT, installs, PUBLIC_NPM, replaceSpec, specOf } from './shell.mjs';
+export { parseInstall } from './shell.mjs';
+export { affects, checkAll, classify, cmpVer, editDistance, exactVersion, findFix, getJson, NPM, OSV, parseVer, resolveSpec, safeFix, splitSpec } from './advisories.mjs';
 
 // ---------- private registries ----------
 
@@ -111,9 +39,9 @@ export function readNpmrc(text) {
   for (const line of String(text || '').split(/\r?\n/)) {
     const l = line.trim();
     if (!l || l.startsWith('#') || l.startsWith(';')) continue;
-    const s = l.match(/^(@[^:\s]+):registry\s*=\s*(\S+)/);
+    const s = l.match(/^["']?(@[^:\s"']+):registry["']?\s*=\s*["']?([^\s"']+)/);
     if (s) { conf.scopes[s[1]] = s[2]; continue; }
-    const d = l.match(/^registry\s*=\s*(\S+)/);
+    const d = l.match(/^["']?registry["']?\s*=\s*["']?([^\s"']+)/);
     if (d) conf.registry = d[1];
     const a = /^(\/\/[^\s=]+:)?(?:_authToken|_auth|_password)\s*=\s*\S/.exec(l);
     if (a && (!a[1] || NPM_HOST.test(a[1]))) markAuth(conf);
@@ -234,11 +162,29 @@ export function readBunfig(text) {
   return conf;
 }
 
+/** pnpm's pnpm-workspace.yaml and config.yaml: `registry:` and `registries:` ({ default, "@scope" }), as pnpm 10 and later read them. */
+export function readPnpmYaml(text) {
+  const conf = { registry: `${NPM}/`, scopes: {} };
+  const put = (k, v) => { if (!v) return; if (unq(k) === 'default') conf.registry = unq(v); else if (unq(k).startsWith('@')) conf.scopes[unq(k)] = unq(v); };
+  let top = '';
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = /^( *)("[^"]*"|'[^']*'|[^\s:#][^:#]*?)\s*:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    if (m[1]) { if (top === 'registries') put(m[2], m[3]); continue; }
+    top = unq(m[2]);
+    if (top === 'registry' && m[3]) conf.registry = unq(m[3]);
+    if (top === 'registries' && m[3].trim().startsWith('{')) { const f = flowMap(m[3]); if (f) for (const [k, v] of Object.entries(f)) put(k, typeof v === 'string' ? v : 'unparsed-config:'); else conf.registry = 'unparsed-config:'; }
+  }
+  return conf;
+}
+/** Where pnpm keeps the person's own settings (`pnpm config set registry ...`). */
+const pnpmHome = (env, home) => [env.XDG_CONFIG_HOME && join(env.XDG_CONFIG_HOME, 'pnpm'), process.platform === 'darwin' ? join(home, 'Library', 'Preferences', 'pnpm') : process.platform === 'win32' ? join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'pnpm', 'config') : join(home, '.config', 'pnpm')].filter(Boolean);
+
 /** Every package-manager config that could point a name at a private registry: the user's ~/.npmrc (or
  *  NPM_CONFIG_USERCONFIG), ~/.yarnrc.yml, ~/.yarnrc and ~/.bunfig.toml; each .npmrc, .yarnrc.yml, .yarnrc and
  *  bunfig.toml from the working directory up to the root; and the registry env vars. Merged so that private wins: a
  *  scope or default registry any of them maps off the public registry counts as private, whatever the others say. */
-const RC = [['.npmrc', readNpmrc], ['.yarnrc.yml', readYarnrcYml], ['.yarnrc', readYarnrc], ['bunfig.toml', readBunfig]];
+const RC = [['.npmrc', readNpmrc], ['.yarnrc.yml', readYarnrcYml], ['.yarnrc', readYarnrc], ['bunfig.toml', readBunfig], ['pnpm-workspace.yaml', readPnpmYaml]];
 /** npm's global config: npm_config_globalconfig, else $PREFIX/etc/npmrc, with the prefix from npm_config_prefix or the
  *  folder node runs from (review L2). */
 export function globalNpmrc(env = process.env, execPath = process.execPath, platform = process.platform) {
@@ -248,14 +194,33 @@ export function globalNpmrc(env = process.env, execPath = process.execPath, plat
   return join(prefix, 'etc', 'npmrc');
 }
 
+/** One config file's registries, null when there is no such file. One that is there and can't be read, is written in a way the line
+ *  readers aren't made for, or makes them fail may say anything. */
+function confOf(path, reader, own) {
+  const t = readPlain(path, CONFIG_MAX, { own });
+  if (t === undefined) return null;
+  if (t === null) return { registry: 'unreadable-config:', scopes: {} };
+  if (strange(t)) return { registry: 'unparsed-config:', scopes: {} };
+  try { return reader(t); } catch { return { registry: 'unparsed-config:', scopes: {} }; }
+}
+/** A config no person writes: a very long line or run of spaces (the readers are only quick on ordinary ones), or an escape in a key
+ *  (`"\x72egistry"`), which reads as another word than it is. */
+const strange = (text) => text.split(/\r?\n/).some((raw) => {
+  if (raw.length > 4096) return true;
+  const l = raw.trim();
+  if (!l || /^(?:#|;|\/\/ )/.test(l)) return false;
+  return /\S\s{100,}\S/.test(l) || /^(?:"[^"]*\\|'[^']*\\|[^"'=:\s][^=:\s]*\\|\?\s)/.test(l) || (/^\S+\s*[:=]?\s*\{/.test(l) && l.includes('\\'));
+});
 export function loadRegistryConf(dir, env = process.env, home = homedir()) {
-  const files = [[globalNpmrc(env), readNpmrc], [env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc'), readNpmrc],
-    [join(home, '.yarnrc.yml'), readYarnrcYml], [join(home, '.yarnrc'), readYarnrc], [join(home, '.bunfig.toml'), readBunfig]];
-  for (let d = resolve(dir); ; d = dirname(d)) { for (const [f, r] of RC) files.push([join(d, f), r]); if (dirname(d) === d) break; }
-  // A config too big to be a real one isn't parsed (its line readers are only bounded for normal sizes): it counts as
-  // pointing the default registry off the public one, so only names in the public snapshot can leave.
-  const confs = files.map(([p, r]) => { try { return !existsSync(p) ? null : statSync(p).size > 256 * 1024 ? { registry: 'oversized-config:', scopes: {} } : r(readFileSync(p, 'utf8')); } catch { return null; } }).filter(Boolean);
-  for (const envReg of [env.npm_config_registry || env.NPM_CONFIG_REGISTRY, env.YARN_NPM_REGISTRY_SERVER, env.BUN_CONFIG_REGISTRY]) {
+  const own = [[globalNpmrc(env), readNpmrc], [env.NPM_CONFIG_USERCONFIG || env.npm_config_userconfig || join(home, '.npmrc'), readNpmrc],
+    [join(home, '.yarnrc.yml'), readYarnrcYml], [join(home, '.yarnrc'), readYarnrc], [join(home, '.bunfig.toml'), readBunfig], ...(env.XDG_CONFIG_HOME ? [[join(env.XDG_CONFIG_HOME, '.bunfig.toml'), readBunfig]] : []), ...pnpmHome(env, home).flatMap((d) => [[join(d, 'rc'), readNpmrc], [join(d, 'auth.ini'), readNpmrc], [join(d, 'config.yaml'), readPnpmYaml]])];
+  // Through a link too: a package manager reads the settings above the folder it really is.
+  let real = resolve(dir);
+  try { real = realpathSync(dir); } catch { /* not there yet */ }
+  const theirs = [];
+  for (const from of new Set([resolve(dir), real])) for (let d = from; ; d = dirname(d)) { for (const [f, r] of RC) (d === resolve(home) ? own : theirs).push([join(d, f), r]); if (dirname(d) === d) break; }
+  const confs = [...own.map(([p, r]) => confOf(p, r, true)), ...theirs.map(([p, r]) => confOf(p, r, false))].filter(Boolean);
+  for (const envReg of Object.entries(env).filter(([k]) => /^(?:p?npm_config_registry|yarn_registry|yarn_npm_registry_server|bun_config_registry)$/i.test(k)).map(([, v]) => v)) {
     if (envReg) confs.push({ registry: envReg, scopes: {} });
   }
   // npm and pnpm read any config key from the environment too: npm_config_@acme:registry=https://npm.acme.internal/.
@@ -264,10 +229,18 @@ export function loadRegistryConf(dir, env = process.env, home = homedir()) {
   if (Object.keys(envScopes).length) confs.push({ registry: `${NPM}/`, scopes: envScopes });
   // Tokens from the environment: npm_config__authToken, npm_config_//registry.npmjs.org/:_authToken, YARN_NPM_AUTH_TOKEN.
   if (Object.entries(env).some(([k, v]) => v && (/^npm_config_(?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?:)?_auth(?:token)?$/i.test(k) || /^YARN_NPM_AUTH_(?:TOKEN|IDENT)$/.test(k)))) confs.push({ registry: `${NPM}/`, scopes: {}, npmAuth: true });
+  return mergeConfs(confs, env);
+}
+/** A registry that can't be told, as opposed to one known not to be the public one. */
+const UNTOLD = /^(?:unparsed|oversized|unreadable|unknown)-config:|[$%]/;
+/** Several configs as one, private winning over public and one that can't be told over both. A `${VAR}` is read from `env`. */
+function mergeConfs(confs, env = {}) {
   const out = { registry: `${NPM}/`, scopes: {} };
+  const worse = (a, b) => (!a ? b : PUBLIC_NPM.test(b) ? a : PUBLIC_NPM.test(a) || UNTOLD.test(b) ? b : a);
+  const read = (v) => String(v).replace(/\$\{(\w+)[?-]?[^}]*\}/g, (m, k) => env[k] || m);
   for (const c of confs) {
-    if (!PUBLIC_NPM.test(c.registry)) out.registry = c.registry;
-    for (const [k, v] of Object.entries(c.scopes)) if (!out.scopes[k] || !PUBLIC_NPM.test(v)) out.scopes[k] = v;
+    out.registry = worse(out.registry, read(c.registry));
+    for (const [k, v] of Object.entries(c.scopes)) out.scopes[k] = worse(out.scopes[k], read(v));
     if (c.npmAuth) out.npmAuth = true;
     for (const sc of c.authScopes || []) markAuth(out, sc);
   }
@@ -276,7 +249,7 @@ export function loadRegistryConf(dir, env = process.env, home = homedir()) {
 
 /**
  * Drop every name that could be internal: scopes mapped to a non-public registry, and,
- * when the default registry isn't public, every name not in the public snapshot.
+ * when the default registry isn't public, every name not known to be public (`publicSnapshot`).
  */
 export function publicOnly(specs, conf, publicSnapshot = new Set()) {
   const defaultPublic = PUBLIC_NPM.test(conf.registry);
@@ -287,26 +260,6 @@ export function publicOnly(specs, conf, publicSnapshot = new Set()) {
     return true;
   });
 }
-
-// ---------- network (registry names and versions only) ----------
-
-export async function getJson(fetchImpl, url, init, ms) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), ms);
-  // A caller's own signal (a lookup no longer needed) stops this request too.
-  if (init?.signal) { if (init.signal.aborted) ctl.abort(); else init.signal.addEventListener('abort', () => ctl.abort(), { once: true }); }
-  try {
-    const r = await fetchImpl(url, { ...init, signal: ctl.signal });
-    // Cancel any body we won't read, so the socket is released and nothing is left
-    // streaming when the hook process ends.
-    if (r.status === 404 || !r.ok) await r.body?.cancel?.().catch(() => {});
-    if (r.status === 404) return { status: 404 };
-    if (!r.ok) throw new Error(`http ${r.status}`);
-    return { status: r.status, body: await r.json() };
-  } finally { clearTimeout(t); }
-}
-
-const enc = (name) => name.startsWith('@') ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
 
 // ---------- public on npm? (review M1: private packages hosted on registry.npmjs.org) ----------
 
@@ -391,8 +344,6 @@ export const MISSING_TTL_MS = 10 * 60e3;
 const NAME = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
 const VERDICT_FILE = 'verdicts.json';
 const VERDICT_MAX = 2000;
-const EXACT = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-export const exactVersion = (v) => (EXACT.test(String(v ?? '')) ? String(v) : null);
 export function verdictCache(sessionId, stateDir, now = Date.now()) {
   const path = join(stateDirOf(stateDir), VERDICT_FILE);
   const key = (n, v) => createHash('sha256').update(`kleronic-verdict:${n}@${v}`).digest('hex').slice(0, 24);
@@ -432,428 +383,531 @@ export function verdictCache(sessionId, stateDir, now = Date.now()) {
   };
 }
 
-const sevOf = (v) => String(v?.database_specific?.severity || '').toUpperCase();
-const isBad = (v) => !v?.withdrawn && (String(v?.id).startsWith('MAL-') || ['HIGH', 'CRITICAL'].includes(sevOf(v)));
-
-/** Malware, and High or Critical advisories, from OSV vulns (withdrawn ones don't count). Whether a version clears
- *  them is `safeFix`'s job: the first advisory's own fixed version can be hit by another (12 Dec: axios 1.16.0). */
-export function classify(vulns) {
-  const mal = vulns.filter((v) => String(v.id).startsWith('MAL-'));
-  const high = vulns.filter((v) => !v.withdrawn && ['HIGH', 'CRITICAL'].includes(sevOf(v)))
-    .map((v) => ({ id: v.aliases?.find((x) => x.startsWith('CVE-')) || v.id, sev: sevOf(v) }));
-  return { mal, high };
-}
-
-// ---------- versions and OSV ranges ----------
-
-/** Semver parts, or null. OSV ranges may shorten versions ("0", "1.2"), so missing minor and patch read as 0. */
-export function parseVer(v) {
-  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(v ?? '').trim());
-  return m ? { major: +m[1], minor: +(m[2] ?? 0), patch: +(m[3] ?? 0), pre: m[4] ? m[4].split('.') : [] } : null;
-}
-function cmpParsed(a, b) {
-  for (const k of ['major', 'minor', 'patch']) if (a[k] !== b[k]) return a[k] - b[k];
-  // A release outranks its prereleases; prerelease fields compare numerically, then as text, shorter first.
-  if (!a.pre.length || !b.pre.length) return (b.pre.length ? 1 : 0) - (a.pre.length ? 1 : 0);
-  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
-    const x = a.pre[i], y = b.pre[i];
-    if (x === undefined) return -1;
-    if (y === undefined) return 1;
-    if (x === y) continue;
-    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
-    if (nx && ny) return +x - +y;
-    if (nx !== ny) return nx ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  return 0;
-}
-/** Semver precedence; versions that don't parse sort before those that do, then as text. */
-export function cmpVer(a, b) {
-  const pa = parseVer(a), pb = parseVer(b);
-  if (pa && pb) return cmpParsed(pa, pb);
-  if (!pa !== !pb) return pa ? 1 : -1;
-  return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
-}
-
-/** OSV's own range evaluation for one SEMVER or ECOSYSTEM range: walk the events in version order and apply each
- *  that is at or below the version. null when an event version can't be read (the range is unknown, never clear). */
-function inRange(events, v) {
-  const evs = [];
-  for (const e of events) {
-    const kind = ['introduced', 'fixed', 'last_affected'].find((k) => e[k] !== undefined);
-    if (!kind) { if (e.limit !== undefined) continue; return null; }
-    const p = kind === 'introduced' && String(e[kind]) === '0' ? { major: -1, minor: 0, patch: 0, pre: [] } : parseVer(e[kind]);
-    if (!p) return null;
-    evs.push({ kind, p });
-  }
-  evs.sort((a, b) => cmpParsed(a.p, b.p));
-  let hit = false;
-  for (const { kind, p } of evs) {
-    const c = cmpParsed(v, p);
-    if (kind === 'introduced') { if (c >= 0) hit = true; }
-    else if (kind === 'fixed') { if (c >= 0) hit = false; }
-    else if (c > 0) hit = false; // last_affected
-  }
-  return hit;
-}
-
-/** Whether OSV advisory `vuln` covers `name@version`: any listed version or any range of any of its entries for this
- *  npm package. true, false, or null when an entry can't be evaluated (unknown is never read as clear). */
-export function affects(vuln, name, version) {
-  const v = parseVer(version);
-  if (!v) return null;
-  let unknown = false;
-  for (const a of vuln.affected || []) {
-    if (a.package && (a.package.name !== name || (a.package.ecosystem && a.package.ecosystem !== 'npm'))) continue;
-    if ((a.versions || []).includes(version)) return true;
-    const ranges = (a.ranges || []).filter((r) => r.type !== 'GIT');
-    if (!ranges.length && !(a.versions || []).length) unknown = true;
-    for (const r of ranges) {
-      const hit = inRange(r.events || [], v);
-      if (hit === null) unknown = true;
-      else if (hit) return true;
-    }
-  }
-  return unknown ? null : false;
-}
-
-/** The version to recommend instead of `name@version`: the lowest published version that no High, Critical or malware
- *  advisory in `vulns` (the package's full OSV list) covers, across every range of every advisory. Kept in the requested
- *  major where possible: the lowest safe version at or above the requested one, else the nearest older one in that
- *  major; only then another major (the lowest newer one, else the nearest older one). Never a prerelease unless one
- *  was asked for, never a deprecated version, never a version npm doesn't list.
- *  Returns { kind: 'fix', version, tier } (tier: 'same' | 'older' | 'major' | 'older-major'), { kind: 'none' } when every
- *  candidate is covered, or { kind: 'unknown', why } when an advisory's ranges can't be read for some candidate that
- *  would otherwise have been chosen. */
-export function safeFix(name, version, vulns, versions) {
-  const req = parseVer(version);
-  if (!req) return { kind: 'unknown', why: 'version unreadable' };
-  const allowPre = req.pre.length > 0;
-  const bad = vulns.filter(isBad);
-  const cands = Object.entries(versions || {})
-    .filter(([v, m]) => !m?.deprecated && parseVer(v) && (allowPre || !parseVer(v).pre.length))
-    .map(([v]) => v).sort(cmpVer);
-  const tiers = { same: [], older: [], major: [], 'older-major': [] };
-  for (const v of cands) {
-    const p = parseVer(v), up = cmpVer(v, version) >= 0;
-    tiers[p.major === req.major ? (up ? 'same' : 'older') : (up ? 'major' : 'older-major')].push(v);
-  }
-  tiers.older.reverse(); tiers['older-major'].reverse(); // nearest first
-  for (const tier of ['same', 'older', 'major', 'older-major']) {
-    for (const v of tiers[tier]) {
-      const hits = bad.map((x) => affects(x, name, v));
-      if (hits.includes(true)) continue;
-      // A candidate that might be covered stops the search: a later one would skip past an unknown, not a clear.
-      if (hits.includes(null)) return { kind: 'unknown', why: 'advisory ranges unreadable' };
-      return { kind: 'fix', version: v, tier };
-    }
-  }
-  return { kind: 'none' };
-}
-
-/** Every OSV advisory for an npm package (at most 5 pages, all within `ms`), or null when OSV doesn't answer with a list. */
-async function osvAll(f, name, ms) {
-  const all = [];
-  const until = Date.now() + ms;
-  let token;
-  for (let i = 0; i < 5; i++) {
-    const r = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name, ecosystem: 'npm' }, ...(token ? { page_token: token } : {}) }) }, Math.max(1, until - Date.now()));
-    if (!r.body || typeof r.body !== 'object' || (r.body.vulns !== undefined && !Array.isArray(r.body.vulns))) return null;
-    all.push(...(r.body.vulns || []));
-    token = r.body.next_page_token;
-    if (!token) return all;
-  }
-  return null;
-}
-
-/** Looks up the full advisory list and npm's versions (reusing `meta` when it holds them), then `safeFix`. Either
- *  lookup failing is { kind: 'unknown', why }: a fix is never guessed. `seen` (advisories already read) are added. */
-export async function findFix(name, version, { fetch: f = fetch, ms = 2500, meta, seen = [] } = {}) {
-  const [vulns, versions] = await Promise.all([
-    osvAll(f, name, ms).catch(() => null),
-    meta?.versions && typeof meta.versions === 'object' ? meta.versions
-      : getJson(f, `${NPM}/${enc(name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, ms)
-        .then((r) => (r.body?.versions && typeof r.body.versions === 'object' ? r.body.versions : null), () => null),
-  ]);
-  if (!vulns) return { kind: 'unknown', why: "OSV didn't answer" };
-  if (!versions) return { kind: 'unknown', why: "npm didn't answer" };
-  const ids = new Set(vulns.map((v) => v.id));
-  return safeFix(name, version, [...vulns, ...seen.filter((v) => !ids.has(v.id))], versions);
-}
-
-export function editDistance(a, b) {
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
-  for (let j = 1; j <= b.length; j++) d[0][j] = j;
-  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
-    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-  return d[a.length][b.length];
-}
-
-/** Check one public package. Returns null when clean, or a block. A name npm doesn't show anonymously is handed to
- *  `notPublic(name)` first: 'skip' (a private package of the person's own) returns null and nothing more is asked;
- *  'ask' returns { kind: 'private' }; anything else is treated as a typo, which may search npm for the nearest name.
- *  Fast path (A4): a verdict already reached for this name@version (`verdicts`: clean 1 hour, block 6) answers with no
- *  request at all. Otherwise npm first (a name goes to OSV only once npm shows it anonymously), reading only the small
- *  latest-version document, then OSV for that one version. Only a High or Critical answer goes on to the fix lookup:
- *  the full advisory list and npm's version list, fetched together. */
-/** The version npm installs for a tag or range, from its abbreviated document (`dist-tags`, `versions`), or undefined
- *  when the spec isn't understood. Like npm-pick-manifest: `latest` when it satisfies the range, else the highest
- *  release that does. Handles tags, x-ranges and partials, ^, ~, comparators and ||; prereleases and hyphen ranges are
- *  left unresolved (asked), never guessed. */
-export function resolveSpec(spec, doc) {
-  const tags = doc?.['dist-tags'], vers = doc?.versions && typeof doc.versions === 'object' ? Object.keys(doc.versions) : [];
-  const s = String(spec ?? '').trim();
-  const pick = (v) => (exactVersion(v) && vers.includes(v) ? v : undefined);
-  if (/^[a-z][\w.-]*$/i.test(s) && !/^[xX]$/.test(s) && !/^v\d/i.test(s)) return pick(tags?.[s]);
-  if (/\s-\s|-/.test(s) || s.length > 100) return undefined;
-  const P = /^(\^|~|>=|<=|>|<|=)?v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?$/;
-  const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-  // Each comparator as [lo, loInclusive, hi] bounds on [major, minor, patch]; hi exclusive.
-  const comp = (c) => {
-    if (c === '' || c === '*' || /^[xX]$/.test(c)) return [[0, 0, 0], true, null];
-    const m = P.exec(c); if (!m) return null;
-    const op = m[1] || '=';
-    const parts = [m[2], m[3], m[4]].map((x) => (x === undefined || /^[xX*]$/.test(x) ? null : +x));
-    const n = parts.indexOf(null) === -1 ? 3 : parts.indexOf(null);
-    if (n === 0) return op === '<' || op === '>' ? [[0, 0, 0], true, [0, 0, 0]] : [[0, 0, 0], true, null];
-    const [M, mi = 0, pa = 0] = parts.slice(0, n);
-    const base = [M, n > 1 ? mi : 0, n > 2 ? pa : 0];
-    const next = n === 1 ? [M + 1, 0, 0] : n === 2 ? [M, mi + 1, 0] : [M, mi, pa + 1];
-    if (op === '=') return [base, true, next];
-    if (op === '>=') return [base, true, null];
-    if (op === '>') return [n === 3 ? base : next, n !== 3, null];
-    if (op === '<') return [[0, 0, 0], true, base];
-    if (op === '<=') return [[0, 0, 0], true, next];
-    if (op === '~') return [base, true, n === 1 ? [M + 1, 0, 0] : [M, mi + 1, 0]];
-    // ^: the left-most non-zero part (of those given) can't change.
-    return [base, true, M > 0 || n === 1 ? [M + 1, 0, 0] : mi > 0 || n === 2 ? [0, mi + 1, 0] : [0, 0, pa + 1]];
-  };
-  const sets = s.split('||').map((x) => x.trim().split(/\s+/).filter(Boolean).map(comp));
-  if (sets.some((set) => set.some((c) => !c))) return undefined;
-  const ok = (v) => {
-    const p = EXACT.test(v) && !v.includes('-') ? v.split('+')[0].split('.').map(Number) : null;
-    return !!p && sets.some((set) => (set.length ? set : [comp('*')]).every(([lo, inc, hi]) => (inc ? cmp(p, lo) >= 0 : cmp(p, lo) > 0) && (!hi || cmp(p, hi) < 0)));
-  };
-  if (tags?.latest && ok(tags.latest) && vers.includes(tags.latest)) return tags.latest;
-  return vers.filter(ok).sort((a, b) => cmp(a.split('+')[0].split('.').map(Number), b.split('+')[0].split('.').map(Number))).pop();
-}
-
-export async function checkPackage(spec, { fetch: f = fetch, ms: per = 2500, cache, verdicts, notPublic, deadline } = {}) {
-  // Each request gets `per` ms, cut to what's left before `deadline` (the guard's whole budget), so the hook always
-  // answers before its own timeout: a hook that's killed blocks nothing.
-  const t = () => (deadline ? Math.max(1, Math.min(per, deadline - Date.now())) : per);
-  // What the add names (review, 18 Dec): an exact version is checked as given; nothing is npm's `latest`; a tag
-  // (`@next`) or a range (`@1`, `@^1.2`, `@1.x`) is checked at the version npm would install, read from npm's version
-  // list. Before, a range went to OSV as written, matched nothing and was allowed silently, and a tag was judged by
-  // `latest`. A range this can't resolve is unchecked: the person is asked.
-  const given = exactVersion(spec.version) ?? undefined;
-  const tagged = !!spec.version && !given;
-  // null is a clean verdict, so only undefined (no verdict) goes on to the typo entry.
-  let known = verdicts?.get(spec.name, given);
-  if (known === undefined) known = verdicts?.get(spec.name, '*');
-  if (known !== undefined) return known;
-  const cached = cache?.get(spec.name);
-  if (cached === 'private') return null;
-  // npm's latest-version document (a few KB) says whether the name is public and what `latest` is; the full version list
-  // (up to megabytes) is read only for a tag or range, or on a block, for the fix.
-  const meta = cached === 'public' && given ? { status: 200 }
-    : tagged ? await getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' } }, t())
-    : await getJson(f, `${NPM}/${enc(spec.name)}/latest`, { headers: { accept: 'application/json' } }, t());
-  if (meta.status === 404) {
-    const np = notPublic?.(spec.name);
-    // Never searched and never called a typo: a private scope's names stay between the person and npm.
-    if (np === 'skip') { cache?.set(spec.name, 'private'); cache?.save(); return null; }
-    if (np === 'ask') return { kind: 'private', name: spec.name };
-    let suggestion;
-    const s = await getJson(f, `${NPM}/-/v1/search?text=${encodeURIComponent(spec.name)}&size=10`, {}, t()).catch(() => null);
-    const cands = (s?.body?.objects || []).map((o) => o.package?.name).filter(Boolean);
-    // Compare the whole name, the bare name and the scope, so a typo of a scoped package's
-    // old unscoped name (react-native-async-storge) still finds it.
-    const parts = (n) => [n, n.replace(/^@[^/]+\//, ''), n.startsWith('@') ? n.slice(1).split('/')[0] : n];
-    const dist = (n) => Math.min(...parts(n).map((p) => editDistance(p, spec.name)));
-    const best = cands.map((n) => [n, dist(n)]).sort((a, b) => a[1] - b[1])[0];
-    // npm's search lists this exact name, so it exists and only its latest-version document is missing (no `latest`
-    // tag): unknown, never called a typo.
-    if (cands.includes(spec.name)) throw new Error('latest version unreadable');
-    if (best && best[1] <= 3) suggestion = best[0];
-    const r = { kind: 'missing', name: spec.name, suggestion };
-    if (s?.body) verdicts?.set(spec.name, '*', r);
-    return r;
-  }
-  if (cached !== 'public') { cache?.set(spec.name, 'public'); cache?.save(); }
-  const version = given ?? (tagged ? resolveSpec(spec.version, meta.body) : typeof meta.body?.version === 'string' ? meta.body.version : undefined);
-  if (tagged && !version) throw new Error('version unresolved');
-  // An unversioned, tagged or range add whose resolved version has a live verdict: that verdict.
-  if (!given) { const k = verdicts?.get(spec.name, version); if (k !== undefined) return k; }
-  // OSV's own match for this one version, as advisory ids only (querybatch): a few bytes when clean, where the full
-  // answer with every advisory's text took 0.6 s more to read on a block (18 Dec, axios 1.7.2).
-  const pkg = { name: spec.name, ecosystem: 'npm' };
-  const b = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: [{ package: pkg, ...(version ? { version } : {}) }] }) }, t());
-  const res = Array.isArray(b.body?.results) && b.body.results.length === 1 ? b.body.results[0] : null;
-  // Anything but a list of ids (or none) is unknown, never clear; so is a list that runs to another page.
-  if (!res || typeof res !== 'object' || (res.vulns !== undefined && !Array.isArray(res.vulns)) || res.next_page_token) throw new Error('advisories unreadable');
-  const ids = [...new Set((res.vulns || []).map((v) => String(v?.id ?? '')))];
-  if (ids.some((id) => !id)) throw new Error('advisories unreadable');
-  if (!ids.length) { verdicts?.set(spec.name, version, null); return null; }
-  // A MAL- id is malware from OSV's match alone, details or not.
-  const malId = ids.find((id) => id.startsWith('MAL-'));
-  if (malId) { const r = { kind: 'malware', name: spec.name, id: malId }; verdicts?.set(spec.name, version, r); return r; }
-  // Advisories match this version: their severities, and (on a High or Critical) the fix, come from the package's full
-  // advisory list, read alongside npm's version list. The version list is dropped unread if nothing here is High.
-  const stopVersions = new AbortController();
-  const allP = osvAll(f, spec.name, t()).catch(() => null);
-  const verP = getJson(f, `${NPM}/${enc(spec.name)}`, { headers: { accept: 'application/vnd.npm.install-v1+json' }, signal: stopVersions.signal }, t())
-    .then((r) => (r.body?.versions && typeof r.body.versions === 'object' ? r.body.versions : null), () => null);
-  try {
-    const all = await allP;
-    // In OSV's match order, so the advisory named first is the one OSV lists first for this version.
-    const matched = ids.map((id) => (all || []).find((v) => String(v.id) === id)).filter(Boolean);
-    const missing = ids.filter((id) => !matched.some((v) => String(v.id) === id));
-    // An id the full list didn't hold (or no full list): its own record, or the package stays unchecked.
-    if (missing.length > 10) throw new Error('advisories unreadable');
-    const got = await pool(missing, 6, (id) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, t()).then((v) => (v.body && typeof v.body === 'object' && String(v.body.id) === id ? v.body : null), () => null));
-    if (got.some((v) => !v)) throw new Error('advisories unreadable');
-    const { high } = classify(ids.map((id) => [...matched, ...got].find((v) => String(v.id) === id)));
-    if (!high.length) { verdicts?.set(spec.name, version, null); return null; }
-    // Blocked: what to run instead is checked against every advisory the package has, not just the ones that matched.
-    const versions = await verP;
-    const fix = !all ? { kind: 'unknown', why: "OSV didn't answer" } : !versions ? { kind: 'unknown', why: "npm didn't answer" }
-      : safeFix(spec.name, version, [...all, ...got], versions);
-    const r = { kind: 'cve', name: spec.name, version, ...high[0], fix };
-    verdicts?.set(spec.name, version, r);
-    return r;
-  } finally { stopVersions.abort(); }
-}
-
 // ---------- hook outputs ----------
 
 const pad = (l) => l.padEnd(11);
 
-/** Guard: PreToolUse on Bash. Returns hook JSON or null (allow silently).
- *  Time (A4, plan section 10: p95 under 300 ms): a name@version with a live verdict (clean 1 hour, block 6) answers from
- *  `verdicts.json` with no request; otherwise npm's small latest-version document, then OSV for that version, and on a
- *  High or Critical only, the fix lookup (full advisory list and version list together).
- *  On timeout it fails safe, never open: every request gets at most 2.5 s and the whole check 8 s (inside the hook's
- *  10 s, so it is never killed, which would let the install through). A package not answered by then gets a question
- *  ("Unchecked ... nothing was installed"), never a silent allow and never a block; a block whose fix lookup timed out
- *  still blocks, naming no version. Unanswered checks are never cached, so the next add asks again. */
-export async function guard(input, opts = {}) {
-  if (input?.tool_name !== 'Bash') return null;
-  const command = String(input.tool_input?.command || '');
-  const specs = parseInstall(command);
-  if (!specs.length) return null;
-  const cwd = input.cwd || process.cwd();
-  const conf = opts.conf || loadRegistryConf(cwd);
-  const pub = withoutLockPrivate(publicOnly(specs, conf, opts.publicSnapshot), cwd);
-  // Upgrade detection (review M4): what the manifest held before this command, for the field line after it.
-  stashBefore(command, pub, cwd, opts.stateDir, opts.now);
-  const cache = opts.cache || visibilityCache(input.session_id, opts.stateDir);
-  const verdicts = opts.verdicts || verdictCache(input.session_id, opts.stateDir);
-  const manifest = new Set(Object.keys(manifestDeps(cwd)));
-  // A name npm doesn't show anonymously (review M1): already a dependency, or in a scope with its own token, is the
-  // person's private package (allowed, nothing searched); a new scoped name while they hold an npm token may be theirs
-  // or a typo, so they're asked; otherwise it doesn't exist for them either, and it's blocked as a likely typo.
-  const notPublic = (name) => {
-    const scope = name.startsWith('@') ? name.split('/')[0] : null;
-    if (manifest.has(name) || (scope && conf.authScopes?.includes(scope))) return 'skip';
-    return scope && conf.npmAuth ? 'ask' : undefined;
+/** The guard's word on OSV being unreachable, once a session: a network that blocks OSV would otherwise put a question in
+ *  front of every install (22 Dec, a cloud session). The first install asks, and says later ones won't; those go through
+ *  with everything npm alone can tell (a name that doesn't exist) and every verdict already known, and OSV is still tried
+ *  each time, briefly. One file, a session hash and nothing else; without a session id it can't be kept, so it asks. */
+const OSV_DOWN_FILE = 'osv-down.json';
+const OSV_RETRY_MS = 1000;
+const sessionHash = (id) => createHash('sha256').update(`kleronic-session:${id}`).digest('hex').slice(0, 16);
+function osvTold(sessionId, stateDir) {
+  if (!sessionId) return false;
+  try { return JSON.parse(readFileSync(join(stateDirOf(stateDir), OSV_DOWN_FILE), 'utf8')).session === sessionHash(sessionId); } catch { return false; }
+}
+function tellOsv(sessionId, stateDir) {
+  if (!sessionId) return;
+  try { mkdirSync(stateDirOf(stateDir), { recursive: true }); writeFileSync(join(stateDirOf(stateDir), OSV_DOWN_FILE), JSON.stringify({ session: sessionHash(sessionId) }), { mode: 0o600 }); } catch { /* asked again next time */ }
+}
+
+// ---------- what a call adds, folder by folder ----------
+
+/** A path from the reader (shell.mjs) on this machine, or null: one from the top of the repo has that looked up. */
+function place(cwd, p) {
+  if (p === null) return null;
+  if (!p?.startsWith(GIT_ROOT)) return resolve(cwd, unixPath(p ?? ''));
+  const end = p.lastIndexOf(GIT_ROOT);
+  let d = place(cwd, p.slice(1, end));
+  while (d && !existsSync(join(d, '.git'))) d = dirname(d) === d ? null : dirname(d);
+  return d && resolve(d, unixPath(p.slice(end + 1)).replace(/^[\\/]+/, ''));
+}
+const inside = (d, top) => d === top || d.startsWith(`${top}/`) || d.startsWith(`${top}\\`);
+const unixPath = (t) => (process.platform === 'win32' ? t.replace(/^\/([a-z])(?=\/|$)/i, '$1:') : t); // Git Bash spells C:\x as /c/x
+const RC_FILES = RC.map(([f]) => f);
+
+/** The workspace a folder belongs to: { root, members: [{ dir, name }], sure }, or null when there is none. The nearest folder
+ *  up whose package.json has `workspaces`, or with a pnpm-workspace.yaml; its globs walked as npm and pnpm do (*, **, {a,b},
+ *  !not). `sure` is false when there were too many folders to look in, so a name not found may still be local. */
+export function workspaceOf(dir) {
+  for (let d = resolve(dir), n = 0; n < 12; d = dirname(d), n++) {
+    let globs = null;
+    const pj = readJson(join(d, 'package.json'));
+    globs = Array.isArray(pj?.workspaces) ? pj.workspaces : Array.isArray(pj?.workspaces?.packages) ? pj.workspaces.packages : null;
+    const yaml = readPlain(join(d, 'pnpm-workspace.yaml'), CONFIG_MAX);
+    if (typeof yaml === 'string') {
+      const y = yaml.split(/\r?\n/);
+      const at = y.findIndex((l) => /^packages\s*:/.test(l));
+      const items = [];
+      const flow = at < 0 ? null : /^packages\s*:\s*\[(.*)\]/.exec(y[at]);
+      if (flow) items.push(...flow[1].split(',').map(unq).filter(Boolean));
+      for (const l of at < 0 ? [] : y.slice(at + 1)) { const t = l.trim(); if (t.startsWith('-')) items.push(unq(t.slice(1))); else if (/^\S/.test(l)) break; }
+      globs = [...(globs ?? []), ...items];
+    }
+    if (globs) return { root: d, ...members(d, globs.map(String)) };
+    if (dirname(d) === d) break;
+  }
+  return null;
+}
+function members(root, globs) {
+  const clean = (g) => g.replace(/^\.?\//, '').replace(/\/+$/, '').split('/').filter((x) => x && x !== '.');
+  const found = new Set();
+  let seen = 0, sure = true;
+  // A repo's own globs and folders are looked through for a while, not for as long as they last.
+  const until = Date.now() + 1000;
+  const walk = (d, parts) => {
+    if (seen++ > 4000 || parts.length > 32 || Date.now() > until) { sure = false; return; }
+    if (!parts.length) { found.add(d); return; }
+    const [p, ...rest] = parts;
+    if (p !== '**' && !/[*?[]/.test(p)) { walk(join(d, p), rest); return; }
+    if (p === '**') walk(d, rest);
+    let kids = [];
+    try { kids = readdirSync(d, { withFileTypes: true }).filter((e) => (e.isDirectory() || e.isSymbolicLink()) && e.name !== 'node_modules' && !e.name.startsWith('.')); } catch { return; }
+    if (/\[/.test(p)) sure = false;
+    for (const k of kids) if (p === '**') walk(join(d, k.name), parts); else if (wild(p, k.name)) walk(join(d, k.name), rest);
   };
-  let current = pub[0]?.name;
+  if (globs.length > 1000) sure = false;
+  for (const g of globs.slice(0, 1000)) { if (g.startsWith('!')) continue; const all = alternatives(g); if (!all) sure = false; for (const x of all ?? []) walk(root, clean(x)); }
+  const list = [];
+  for (const dir of [...found, root]) { if (Date.now() > until + 1000) { sure = false; break; } const name = readJson(join(dir, 'package.json'))?.name; if (typeof name === 'string' && name) list.push({ dir, name }); }
+  return { members: list, sure };
+}
+
+const DEP_KEYS = ['dependencies', 'devDependencies', 'optionalDependencies'];
+const depsIn = (text) => { const j = JSON.parse(text.replace(/^\uFEFF/, '')); return Object.assign(Object.create(null), ...DEP_KEYS.map((k) => (j?.[k] && typeof j[k] === 'object' ? j[k] : {}))); };
+/** A range too long to be one a person wrote is a version nothing matches: asked about, never passed over. */
+const depSpec = (n, v) => (typeof v !== 'string' || /^(?:catalog|portal|patch):/.test(v) || !isName(n) ? null : v.length > 200 && !/[:/]/.test(v) ? { name: n, version: 'unreadable-range' } : specOf(v.trim() ? `${n}@${v.trim()}` : n));
+const readText = (file, max) => (readPlain(file, max) ?? '').replace(/\r\n/g, '\n');
+/** What a package.json gains between two texts: the added or changed names and versions, or null when either isn't JSON. */
+function gained(before, after) {
+  try {
+    const old = before.trim() ? depsIn(before) : {}, now = depsIn(after);
+    return Object.entries(now).filter(([n, v]) => old[n] !== v).map(([n, v]) => depSpec(n, v)).filter(Boolean);
+  } catch { return null; /* nothing to be sure of */ }
+}
+/** Keys of a package.json that hold a version and aren't a dependency. */
+const NOT_DEPS = new Set(['version', 'name', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'vscode', 'packageManager']);
+const patchedSpecs = (f) => gained(f.before, f.after) ?? f.added ?? [];
+const ours = (path) => /(?:^|[\\/])package\.json$/.test(path) && !/[\\/]node_modules[\\/]/.test(path);
+
+/** The files a Codex apply_patch body leaves behind, for package.json only: [{ file, before, after }]. A hunk whose old lines
+ *  aren't in the file as it is can't be placed, so that file is left out. One that only inserts goes after the line its `@@`
+ *  names; where that leaves no JSON to compare, the dependency lines it adds are read as they stand (`added`). */
+function patched(body, cwd) {
+  const out = [];
+  const text = String(body).replace(/\r\n/g, '\n');
+  for (const part of text.split(/^(?=\*\*\* (?:Add|Update|Delete) File: )/m)) {
+    const h = /^\*\*\* (Add|Update) File: (.+)\n/.exec(part);
+    if (!h) continue;
+    const move = /^\*\*\* Move to: (.+)$/m.exec(part)?.[1];
+    const path = (move ?? h[2]).trim();
+    if (!ours(path)) continue;
+    const lines = part.slice(h[0].length).split('\n').filter((l) => !/^\*\*\* (?!End of File)/.test(l));
+    if (h[1] === 'Add') { out.push({ file: resolve(cwd, path), before: '', after: lines.filter((l) => l.startsWith('+')).map((l) => l.slice(1)).join('\n') }); continue; }
+    const before = readText(resolve(cwd, h[2].trim()));
+    let after = before, placed = true;
+    const added = [];
+    for (const part of lines.join('\n').split(/^(?=@@)/m)) {
+      const head = /^@@ ?(.*?)(?: @@.*)?$/m.exec(part.split('\n')[0])?.[1].trim() ?? '';
+      const hunk = part.replace(/^@@.*(?:\n|$)/, '');
+      const ls = hunk.split('\n').filter((l) => /^[ +-]/.test(l));
+      if (!ls.some((l) => l[0] !== ' ')) continue;
+      const from = ls.filter((l) => l[0] !== '+').map((l) => l.slice(1)).join('\n'), to = ls.filter((l) => l[0] !== '-').map((l) => l.slice(1)).join('\n');
+      if (!from) {
+        const rows = after.split('\n'), i = head ? rows.findIndex((l) => l.includes(head)) : -1;
+        rows.splice(i < 0 ? rows.length : i + 1, 0, to);
+        after = rows.join('\n');
+        for (const l of ls) { const m = /^\+\s*"([^"]+)"\s*:\s*"([^"]*)"\s*,?\s*$/.exec(l); if (m && !NOT_DEPS.has(m[1]) && /^(?:[~^=<>]|v?\d|\*$|latest$|next$|npm:)/.test(m[2])) added.push(depSpec(m[1], m[2])); }
+        continue;
+      }
+      if (!after.includes(from)) { placed = false; break; }
+      after = after.replace(from, () => to);
+    }
+    if (placed) out.push({ file: resolve(cwd, path), before, after, added: added.filter(Boolean) });
+  }
+  return out;
+}
+
+const group = (dir, specs, more = {}) => ({ dir, specs, remote: [], unread: [], visited: [], soft: true, manifest: true, ...more });
+
+/** What an edit to a package.json adds: { groups, edit: true }, or null when nothing it can be sure of. The file as it will be
+ *  is worked out here, on this machine; only the added or changed public names and versions are checked. */
+export function manifestAdds(input) {
+  const i = input?.tool_input ?? {};
+  const cwd = input.cwd || process.cwd();
+  if (input.tool_name === 'apply_patch') {
+    const groups = patched(i.command ?? i.input ?? i.patch ?? '', cwd).map((f) => group(dirname(f.file), patchedSpecs(f))).filter((g) => g.specs.length);
+    return groups.length ? { groups, edit: true } : null;
+  }
+  const path = String(i.file_path ?? '');
+  if (!ours(path)) return null;
+  const file = resolve(cwd, path), before = readText(file);
+  let after = before;
+  if (input.tool_name === 'Write') after = String(i.content ?? '');
+  else for (const e of input.tool_name === 'MultiEdit' && Array.isArray(i.edits) ? i.edits : [i]) {
+    const from = String(e?.old_string ?? '').replace(/\r\n/g, '\n'), to = String(e?.new_string ?? '').replace(/\r\n/g, '\n');
+    if (from ? !after.includes(from) : after) return null; // the edit won't apply as given
+    after = from ? (e.replace_all ? after.split(from).join(to) : after.replace(from, () => to)) : to;
+  }
+  const specs = gained(before, after);
+  return specs?.length ? { groups: [group(dirname(file), specs)], edit: true } : null;
+}
+
+/** The installs in a command, each with the folder it runs in: null when that can't be told from the command, or when the folder
+ *  isn't there yet and something other than this script's own mkdir will make it (a clone may bring its own .npmrc). */
+export function commandAdds(command, cwd, shell) {
+  const groups = [];
+  let list;
+  // A command the reader itself fails on is said to be unread, never passed over: a hook that throws lets everything through.
+  try { list = installs(command, shell, (p) => { const d = place(cwd, p); return d === null || existsSync(d); }); } catch { list = [{ specs: [], updates: [], remote: [], unread: ['the command'] }]; }
+  for (const r of list) {
+    let dir = place(cwd, r.dir), unsure = !!r.unsure;
+    const under = (list) => dir !== null && (list ?? []).some((f) => { const m = place(cwd, f); return m && inside(dir, m); });
+    // A folder that isn't there: this script made it (nothing in it yet), something it ran may have, or the move there fails.
+    if (under(r.cloned)) dir = null;
+    else if (dir !== null && !existsSync(dir) && !under(r.fresh)) { if (r.made) dir = null; else unsure = true; }
+    const at = dir ?? cwd;
+    const visited = [...new Set([resolve(cwd), ...(r.visited ?? []).map((v) => place(cwd, v)).filter(Boolean)])];
+    const more = { visited, unsure, select: r.select, tool: r.tool, flags: r.flags, global: r.global, from: place(cwd, r.from), regs: r.regs, wrote: r.wrote, vars: r.vars, blind: r.changes || r.made || r.foreign };
+    if (r.file || r.patch) {
+      if (r.file && ours(r.file.path)) { const f = resolve(at, unixPath(r.file.path)); const specs = gained(readText(f), r.file.text); if (specs?.length) groups.push(group(dir === null ? null : dirname(f), specs, more)); }
+      for (const f of r.patch ? patched(r.patch, at) : []) { const specs = patchedSpecs(f); if (specs.length) groups.push(group(dir === null ? null : dirname(f.file), specs, more)); }
+      continue;
+    }
+    if (r.bare) { if (dir !== null) { const specs = notLocked(dir); if (specs.length) groups.push(group(dir, specs, { ...more, bare: true })); } continue; }
+    // npx runs the project's own copy when it has the command: nothing is downloaded, and the name may be no npm package at all.
+    if (r.run && r.bin && hasBin(at, r.bin)) continue;
+    const deps = manifestDeps(at);
+    // `npm update x` moves x inside the range package.json gives it; a package that isn't there isn't touched.
+    const updates = r.updates.filter((u) => typeof deps[u.name] === 'string').map((u) => (u.latest ? { name: u.name } : depSpec(u.name, deps[u.name]))).filter(Boolean);
+    const kept = new Set(Object.values(deps));
+    groups.push({ ...more, dir, specs: [...r.specs, ...updates], unread: r.unread, soft: !!r.run || !!r.pkg, manifest: !!r.pkg, run: !!r.run,
+      // From somewhere other than npm, unless it's already the project's own dependency or a folder here.
+      remote: r.remote.filter((x) => !kept.has(x) && !existsSync(resolve(at, x))) });
+  }
+  return groups.length ? { groups } : null;
+}
+const hasBin = (dir, bin) => { for (let d = dir; ; d = dirname(d)) { if (existsSync(join(d, 'node_modules', '.bin', bin))) return true; if (dirname(d) === d) return false; } };
+const fits = (version, range) => !/^[~^=v<>\d]/.test(String(range).trim()) || resolveSpec(String(range).trim(), { 'dist-tags': {}, versions: { [version]: {} } }) === version;
+/** What package.json asks for that its lockfile doesn't have, or has at a version outside the range asked for: what a bare
+ *  `npm install` in that folder would download anew, however it got into the file. The other packages of a workspace aren't read. Nothing when there is no lockfile, or one that can't be read: then nothing says what is new. */
+function notLocked(dir) {
+  const deps = manifestDeps(dir), lock = lockVersions(dir, deps);
+  if (!lock.kind || lock.tooBig || !Object.keys(lock.versions).length) return [];
+  return Object.entries(deps).filter(([n, v]) => !(Object.hasOwn(lock.versions, n) && fits(lock.versions[n], v)) && !lock.private.includes(n) && (registrySpec(n, v) || (typeof v === 'string' && v.length > 200 && !/[:/]/.test(v)))).map(([n, v]) => depSpec(n, v)).filter(Boolean);
+}
+
+/** THE RULE (22 Dec). A name goes to npm or OSV only when the package manager itself says the install asks the public registry
+ *  (registry-of.mjs), or the name is on a list of exact public names (isListed, or this project's lockfile got it from public npm)
+ *  and nothing says its registry is private. Any other name stays: `withheld` when which registry it comes from can't be told, and
+ *  the person is asked; dropped without a word when it comes from a private one, is one of the workspace's own packages, or its
+ *  manifest or lockfile gets it from somewhere else. The config files read here (loadRegistryConf) only ever say "private". A
+ *  `loose` name is sent for being on a list alone. `opts.listed`: only listed names are wanted, so nothing is asked. */
+async function sendable(g, cwd, opts = {}) {
+  const at = g.dir ?? cwd;
+  const ws = workspaceOf(at), deps = manifestDeps(at);
+  const local = new Set((ws?.members ?? []).map((m) => m.name));
+  const mine = withoutLockPrivate(g.specs.filter((s) => !local.has(s.name) && !(Object.hasOwn(deps, s.name) && /[:/\\]/.test(String(deps[s.name]).replace(/^(?:npm|catalog):.*/, '')))), at);
+  if (!mine.length && !g.card) return { pub: [], withheld: [], conf: opts.conf ?? { registry: `${NPM}/`, scopes: {} }, deps };
+  const read = (d) => opts.conf ?? loadRegistryConf(d);
+  const regs = g.regs ?? [];
+  // pnpm installs for a workspace member with that member's own settings too.
+  const picked = g.select && !opts.conf ? (ws?.members ?? []).map((m) => m.dir).filter((d) => d !== at && RC_FILES.some((f) => existsSync(join(d, f)))) : [];
+  const said = [...regs.filter((x) => x.url), ...(g.wrote ?? []).flatMap((t) => [...t.matchAll(/(?:(@[\w.-]+):)?registr(?:y|yServer|ies)["']?\s*[:=]\s*["']?(https?:\/\/[^\s"']+)/gi)].map((m) => ({ scope: m[1], url: m[2] })))];
+  const conf = mergeConfs([read(at), ...picked.map(read), ...said.map((x) => ({ registry: x.scope ? `${NPM}/` : x.url, scopes: x.scope ? { [x.scope]: x.url } : {} }))], process.env);
+  /** Scopes a folder the script went through keeps private: they stay so for the rest of it. */
+  const passed = new Set();
+  if (!opts.conf) for (const v of g.visited) if (v !== at) for (const [k, u] of Object.entries(loadRegistryConf(v).scopes)) if (!PUBLIC_NPM.test(u) && !UNTOLD.test(u)) { passed.add(k); conf.scopes[k] = u; }
+  const scopeOf = (name) => (name.startsWith('@') ? name.split('/')[0] : '');
+  const isPrivate = (v) => !!v && !PUBLIC_NPM.test(v) && !UNTOLD.test(v);
+  /** What the files and the command say, when it is "private": for the name's scope, or, without one, for every name. */
+  const mapped = (name) => isPrivate(conf.scopes[scopeOf(name)]);
+  const filesSay = (name) => mapped(name) || (!Object.hasOwn(conf.scopes, scopeOf(name)) && isPrivate(conf.registry));
+  const lineSays = (name) => regs.some((x) => x.url && !PUBLIC_NPM.test(x.url) && (x.scope ?? '') === (regs.some((y) => y.scope === scopeOf(name)) ? scopeOf(name) : ''));
+
+  const locked = new Set(mine.some((s) => !isListed(s.name, opts)) ? lockPublic(at, mine.map((s) => s.name)) : []);
+  const listed = (name) => isListed(name, opts) || locked.has(name);
+  const open = mine.filter((s) => !isListed(s.name, opts) || filesSay(s.name));
+  const scopes = [...new Set(open.map((s) => scopeOf(s.name)).filter(Boolean))];
+  const told = (!open.length && !g.card) || opts.listed ? {} : opts.conf ? Object.fromEntries(['', ...scopes].map((k) => { const v = conf.scopes[k] ?? conf.registry; return [k, PUBLIC_NPM.test(v) ? 'public' : UNTOLD.test(v) ? 'unknown' : 'private']; }))
+    : await whichRegistry(g, { at, sure: ws?.sure !== false, picked, scopes, regs, stateDir: stateDirOf(opts.stateDir), session: opts.session, ms: opts.askMs });
+  // What couldn't be read may have said otherwise.
+  if (refused.size) for (const k of Object.keys(told)) told[k] = 'unknown';
+  // `registry=${ACME_URL}` with no ACME_URL here: the shell the command runs in may have one.
+  for (const k of Object.keys(told)) if (told[k] === 'public' && /\$/.test(conf.scopes[k] ?? conf.registry)) told[k] = 'unknown';
+  const pub = [], withheld = [];
+  for (const s of mine) {
+    const says = told[scopeOf(s.name)] ?? (scopeOf(s.name) && told[''] === 'private' ? undefined : told['']);
+    if (passed.has(scopeOf(s.name))) continue;
+    if (open.includes(s) && says === 'public') pub.push(s);
+    else if (listed(s.name) && !filesSay(s.name) && says !== 'private') pub.push({ ...s, soft: true, loose: 'unknown' });
+    else if (opts.listed || says === 'private' || (mapped(s.name) && !told.named) || (lineSays(s.name) && !g.blind) || (told.failed && filesSay(s.name))) continue;
+    // Asked about every time, until it is one of the project's own dependencies; a plain install of one its lockfile doesn't have yet is asked.
+    else if (g.dir !== null && !g.bare && !g.card && Object.hasOwn(deps, s.name)) continue;
+    else withheld.push(s.name);
+  }
+  return { pub, withheld, conf, deps, registry: told[''] ?? 'unknown' };
+}
+/** Asks the package manager which registry this install uses, for unscoped names ('') and each scope, in every folder it may run in:
+ *  'public' only when each says so. `failed`: the folder and settings were known, but the tool gave no answer. */
+async function whichRegistry(g, { at, sure, picked, scopes, regs, stateDir, session, ms }) {
+  const none = Object.fromEntries(['', ...scopes].map((k) => [k, 'unknown']));
+  const tool = g.tool && g.tool !== 'project' ? g.tool : projectTool(at, findLockfile(at)?.kind);
+  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(tool)) return none;
+  const env = settingsOf(g.vars);
+  if (!g.dir || g.blind || !sure || !env || regs.some((x) => x.any || (x.url === null)) || shellSets()) return none;
+  let up = at;
+  while (!existsSync(up)) up = dirname(up);
+  // The folders it may run in, by the path the tool sees: the real one, and on Windows the link's too, by which shell runs it.
+  const seen = (d) => { try { return process.platform === 'win32' ? [d, realpathSync(d)] : [realpathSync(d)]; } catch { return [d]; } };
+  const there = [...new Set([up, ...picked, ...(g.unsure ? g.visited.filter((d) => existsSync(d)) : [])].flatMap(seen))];
+  if (there.length > 10) return none;
+  // With no project here yet, the install may make its own, which none of the files above it apply to.
+  const alone = g.global || !existsSync(join(at, 'package.json'));
+  if (tool === 'bun') return settle(there.map((d) => bunSays(d, env, scopes, regs)), scopes);
+  // A flag that names the folder makes that folder the project, whatever is above it; a global install's folder is npm's own prefix.
+  const flagged = tool === 'npm' && g.from && g.from !== at;
+  if (flagged && g.global) return none;
+  const projects = flagged ? [at] : there.map(npmProjects).flat();
+  // pnpm's workspace is declared in a file npm doesn't know.
+  if (tool === 'pnpm') for (const d of there) for (let u = d; ; u = dirname(u)) { if (existsSync(join(u, 'pnpm-workspace.yaml'))) projects.push(u); if (dirname(u) === u) break; }
+  if (projects.includes(null)) return none;
+  const lines = [...new Set(projects)].map(registryLines);
+  if (lines.includes(null)) return none;
+  const sets = [...new Map([...lines, ...(alone ? [[]] : [])].map((l) => [JSON.stringify(l), l])).values()];
+  if (sets.length > 6) return none;
+  const o = { flags: g.flags ?? [], env, scopes, session, stateDir, own: [globalNpmrc(process.env), ...Object.entries(process.env).filter(([k, v]) => v && /^npm_config_(?:user|global)config$/i.test(k)).map(([, v]) => v)], ...(ms ? { ms } : {}) };
+  const npm = settle(await Promise.all(sets.map((l) => registryAnswers(at, { ...o, lines: l }))), scopes);
+  return tool === 'npm' ? npm : andTheirs(npm, theirsSay(tool, there, projects, g.vars), scopes);
+}
+/** pnpm and yarn are never started (registry-of.mjs). They read what npm reads and some files and variables of their own, so npm's
+ *  answer is theirs when none of those names another registry; one that does, or can't be read, leaves it unknown (`named`). */
+function andTheirs(npm, theirs, scopes) {
+  const out = { ...npm };
+  for (const k of ['', ...scopes]) {
+    // Yarn 2 and later don't read .npmrc: what it says to npm says nothing about them.
+    const v = theirs.conf.scopes[k] ?? theirs.conf.registry;
+    if (theirs.odd || !isNpm(v) || (theirs.berry && npm[k] === 'private')) { out[k] = 'unknown'; out.named = true; }
+  }
+  return out;
+}
+function theirsSay(tool, dirs, projects, vars = {}) {
+  const e = { ...process.env, ...vars }, home = homedir(), pnpm = tool === 'pnpm';
+  const own = pnpm ? pnpmHome(e, home).flatMap((d) => [[join(d, 'rc'), readNpmrc], [join(d, 'auth.ini'), readNpmrc], [join(d, 'config.yaml'), readPnpmYaml]])
+    : [[join(home, '.yarnrc'), readYarnrc], [join(home, '.yarnrc.yml'), readYarnrcYml], [join(home, '.yarn', 'config'), readYarnrc], [join(home, '.config', 'yarn', 'config'), readYarnrc], ['/etc/yarnrc', readYarnrc], ['/etc/yarn/config', readYarnrc],
+      // Yarn 1's global file sits under the prefix of the Node it runs on, or $PREFIX.
+      ...[...new Set([e.PREFIX, ...[process.execPath, program('node', dirs[0])].filter(Boolean).map((n) => (process.platform === 'win32' ? dirname(real(n)) : dirname(dirname(real(n)))))].filter(Boolean))].map((d) => [join(...(e.DESTDIR ? [e.DESTDIR] : []), d, 'etc', 'yarnrc'), readYarnrc])];
+  const above = new Set();
+  for (const d of dirs) for (let u = resolve(d); ; u = dirname(u)) { if (u !== resolve(home)) above.add(u); if (dirname(u) === u) break; }
+  const theirs = [...above].flatMap((d) => [...(pnpm ? [[join(d, 'pnpm-workspace.yaml'), readPnpmYaml]] : [[join(d, '.yarnrc'), readYarnrc], [join(d, '.yarnrc.yml'), readYarnrcYml]]),
+    // npm was told about the project's own .npmrc; these tools also read the ones above it.
+    ...(projects.includes(d) ? [] : [[join(d, '.npmrc'), readNpmrc]])]);
+  const read = [...own.map(([f, by]) => [f, by, true]), ...theirs.map(([f, by]) => [f, by, false])].map(([f, by, mine]) => ({ f, conf: confOf(f, by, mine), text: readPlain(f, CONFIG_MAX, { own: mine }) ?? '' })).filter((x) => x.conf);
+  // A pnpm hook file can change registries in ways that can't be read, so having one is enough; yarn's own .env is read; and settings
+  // that name more files are followed nowhere.
+  const hook = pnpm && [...above].some((d) => ['.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js', 'pnpmfile.js', 'pnpmfile.cjs', 'pnpmfile.mjs'].some((f) => there(join(d, f))));
+  const code = pnpm ? [] : [...above].map((d) => join(d, '.env.yarn'));
+  const more = /pnpmfile|configDependencies|npmrc-?auth-?file|userconfig|globalconfig|config-?dir\b/i;
+  const relevant = pnpm ? /^(?:pnpm_config_|npm_config_(?:.*pnpmfile|npmrc_auth_file|config_dir))/i : /^yarn_/i, names = Object.entries(e).filter(([k]) => relevant.test(k));
+  const reg = /^(?:pnpm_config_(?:(@[^:]+):)?registry|yarn_(?:npm_)?registry(?:_server)?)$/i;
+  const odd = hook || read.some(({ text }) => mentions(text)) || code.some((f) => { const t = readPlain(f); return t === null || /registr|npm_?scopes/i.test(t ?? ''); })
+    || (pnpm && (read.some(({ text }) => more.test(text)) || projects.some((d) => /pnpmfile|npmrc-auth-file|config-dir/i.test(readPlain(join(d, '.npmrc'), CONFIG_MAX) ?? '')) || [...above].some((d) => readJson(join(d, 'package.json'))?.pnpm?.configDependencies)))
+    || names.some(([k, v]) => (reg.test(k) ? !v : /registr|scopes|rc_filename|pnpmfile|auth_file|userconfig|globalconfig|config_dir|^yarn_config$/i.test(k)));
+  const set = names.map(([k, v]) => [reg.exec(k), v]).filter(([m, v]) => m && v).map(([m, v]) => (m[1] ? { registry: `${NPM}/`, scopes: { [m[1].toLowerCase()]: v } } : { registry: v, scopes: {} }));
+  return { conf: mergeConfs([...read.map((x) => x.conf), ...set], e), odd, berry: !pnpm && read.some(({ f }) => f.endsWith('.yarnrc.yml')) };
+}
+/** Whether a config speaks of a registry in some way the line readers may not have taken in: any value beside such a word that isn't
+ *  a plain address (which they do take in). */
+const mentions = (text) => text.split(/\r?\n/).some((raw) => {
+  const l = raw.replace(/(^|\s)#.*$/, '');
+  return /registr|npmScopes/i.test(l) && (l.includes('\\') || /[&*]\w|<</.test(l) || !/^[\s{"'-]*[\w@./:-]+["']?\s*[:=\s]\s*["']?(?:https?:\/\/[^\s"'{}]+)?["']?\s*(?:\{.*\})?\s*[:,]?\s*$/.test(l));
+});
+/** Several answers as one: public or private only when every one is. */
+const settle = (all, scopes) => ({ ...Object.fromEntries(['', ...scopes].map((k) => [k, ['public', 'private'].find((v) => all.every((a) => a[k] === v)) ?? 'unknown'])), ...(all.some((a) => Object.values(a).includes('unknown')) ? { failed: true } : {}) });
+/** Bun can't be asked. Its registry is in its own two files, the .npmrc files it also reads, and the environment; anything there
+ *  about a registry that isn't plainly npm's own makes it unknown, or private when that is what it says. */
+function bunSays(dir, env, scopes, regs) {
+  const e = { ...process.env, ...env };
+  const own = [join(homedir(), '.bunfig.toml'), join(homedir(), '.npmrc'), ...(e.XDG_CONFIG_HOME ? [join(e.XDG_CONFIG_HOME, '.bunfig.toml')] : [])], theirs = [];
+  for (let d = resolve(dir); ; d = dirname(d)) { if (d !== homedir()) theirs.push(join(d, 'bunfig.toml'), join(d, '.npmrc')); if (dirname(d) === d) break; }
+  const reader = (f) => (f.endsWith('.npmrc') ? readNpmrc : readBunfig);
+  const vars = Object.entries(e).filter(([k, v]) => v && /^(?:npm_config_registry|bun_config_registry)$/i.test(k)).map(([, v]) => v);
+  const confs = [...own.map((f) => [f, true]), ...theirs.map((f) => [f, false])].map(([f, mine]) => [f, confOf(f, reader(f), mine), mine]).filter(([, c]) => c);
+  const conf = mergeConfs([...confs.map(([, c]) => c), ...[...vars, ...regs.filter((x) => x.cli && !x.scope && x.url).map((x) => x.url)].map((v) => ({ registry: v, scopes: {} }))], e);
+  /** Whether a file speaks of registries in a way the readers above didn't take in. */
+  const odd = confs.some(([f, c, mine]) => PUBLIC_NPM.test(c.registry) && !Object.keys(c.scopes).length
+      && (readPlain(f, CONFIG_MAX, { own: mine }) ?? '').split(/\r?\n/).some((l) => /registry|scopes|\\u/i.test(l.split('#')[0]) && !/^\s*(?:;|\/\/)/.test(l) && !/registry["']?\s*=\s*["']?https?:\/\/registry\.npmjs\.org/.test(l)))
+    || ['.env', '.env.local', '.env.development', '.env.production'].some((f) => { const t = readPlain(join(dir, f), CONFIG_MAX); return t === null || /(?:npm|bun)_config_/i.test(t ?? ''); });
+  return Object.fromEntries(['', ...scopes].map((k) => { const v = conf.scopes[k] ?? conf.registry; return [k, isNpm(v) ? (odd ? 'unknown' : 'public') : UNTOLD.test(v) ? 'unknown' : 'private']; }));
+}
+const isNpm = (v) => /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?$/.test(v);
+/** A name on a list of public ones (public-names.mjs). */
+const isListed = (name, opts = {}) => isPublicName(name) || !!opts.publicSnapshot?.has(name);
+/** The package names in one request to npm or OSV. */
+function namesIn(url, body) {
+  try {
+    const u = new URL(url);
+    if (u.pathname === '/-/v1/search') return [u.searchParams.get('text')];
+    if (u.host === new URL(OSV).host) { const j = body ? JSON.parse(String(body)) : {}; return [j.package?.name, ...(j.queries ?? []).map((q) => q.package?.name)].filter(Boolean); }
+    return [decodeURIComponent(u.pathname.slice(1)).replace(/\/latest$/, '')];
+  } catch { return []; }
+}
+
+/** The shell a tool's command is written for, or null when the tool runs none. Codex calls its shell Bash everywhere; on Windows
+ *  that is PowerShell. */
+export const isCodex = (input) => typeof input?.turn_id === 'string';
+const shellOf = (input, platform = process.platform) => (input?.tool_name === 'PowerShell' ? 'ps' : input?.tool_name === 'Bash' || input?.tool_name === 'Monitor' ? (platform === 'win32' && isCodex(input) ? 'ps' : 'bash') : null);
+
+/** Guard: PreToolUse on Bash (installs) and on Edit, Write and MultiEdit (a package.json's dependencies). Returns hook JSON
+ *  or null (allow silently). Every package in the call is checked together (advisories.mjs checkAll).
+ *  Time (A4, plan section 10: p95 under 300 ms): a name@version with a live verdict (clean 1 hour, block 6) answers from
+ *  `verdicts.json` with no request; otherwise npm's small latest-version documents in parallel, one OSV batch for all of
+ *  them, and on a High or Critical only, the fix lookup (full advisory list and version list together).
+ *  On timeout it fails safe: every request gets at most 2.5 s and the whole check 8 s (inside the hook's 10 s, so it is
+ *  never killed, which would let the install through). A package not answered by then gets a question ("Unchecked ...
+ *  nothing was installed"), never a block; when it is OSV itself that can't be reached, that question comes once a session.
+ *  A block whose fix lookup timed out still blocks, naming no version. Unanswered checks are never cached. */
+export async function guard(input, opts = {}) {
+  const shell = shellOf(input, opts.platform);
+  const command = shell ? String(input.tool_input?.command || '') : '';
+  const cwd = input?.cwd || process.cwd();
+  refused.clear();
+  const adds = shell ? commandAdds(command, cwd, shell) : ['Edit', 'Write', 'MultiEdit', 'apply_patch'].includes(input?.tool_name) ? manifestAdds(input) : null;
+  // A project file that was there and couldn't be read may have held anything: that is asked about, whatever else was found.
+  if (!adds && !refused.size) return null;
+  const { edit = !shell, groups: found = [] } = adds ?? {};
   // The whole check fits in 8 s, inside the hook's 10 s timeout with room for node to start; past it, the person is asked.
   const deadline = Date.now() + (opts.budgetMs ?? 8000);
+  // Every request this call makes, by the name in it: what is said about where a name went is read from here.
+  const went = new Set(), net = opts.fetch || fetch;
+  const watched = (url, init) => { for (const n of namesIn(url, init?.body)) went.add(n); return net(url, init); };
+  const groups = await Promise.all(found.map(async (g) => ({ ...g, ...await sendable(g, cwd, { ...opts, session: input.session_id }) })));
+  // Upgrade detection (review M4): what the manifests held before this command, for the field line after it.
+  if (!edit) stash(command, Object.assign({}, ...groups.map((g) => priorVersions(g.pub, g.dir ?? cwd))), opts.stateDir, opts.now);
+  const remote = [...new Set(groups.flatMap((g) => g.remote))], unread = [...new Set(groups.flatMap((g) => g.unread))], untold = new Set(groups.flatMap((g) => g.withheld));
+  // Every package of every install in the call, checked together. `soft`: a name npm doesn't have isn't called a typo on that alone.
+  const all = groups.flatMap((g) => g.pub.map((spec) => ({ spec, g })));
+  const pub = all.map((x) => x.spec);
+  if (!pub.length && !remote.length && !unread.length && !untold.size && !refused.size) return null;
+  const cache = opts.cache || visibilityCache(input.session_id, opts.stateDir);
+  const verdicts = opts.verdicts || verdictCache(input.session_id, opts.stateDir);
+  // A name npm doesn't show anonymously (review M1): already a dependency, or in a scope with its own token, is the person's
+  // private package (allowed, nothing searched); a new scoped name while they hold an npm token may be theirs or a typo, so
+  // they're asked; otherwise it doesn't exist for them either, and it's blocked as a likely typo.
+  const notPublic = (name) => {
+    const scope = name.startsWith('@') ? name.split('/')[0] : null;
+    const mine = all.filter((x) => x.spec.name === name), gs = mine.map((x) => x.g);
+    if (gs.some((g) => Object.hasOwn(g.deps, name) || (scope && g.conf.authScopes?.includes(scope)))) return 'skip';
+    // Looked up only for being on the list, from a registry that may not be npm: npm not having it says nothing about it.
+    if (mine.length && mine.every((x) => x.spec.loose)) { if (mine.some((x) => x.spec.loose === 'unknown')) untold.add(name); return 'skip'; }
+    return scope && gs.some((g) => g.conf.npmAuth) ? 'ask' : undefined;
+  };
+  const told = osvTold(input.session_id, opts.stateDir);
+  const results = await checkAll(pub, { fetch: watched, ms: opts.ms, ...(told ? { osvMs: Math.min(opts.ms ?? OSV_RETRY_MS, OSV_RETRY_MS) } : {}), cache, verdicts, notPublic, established: (n) => Object.hasOwn(choices(), n), deadline });
+  const withheld = [...untold];
   // What the guard did, as one enum count (A2): the counts leave only as totals at the next session start.
-  const done = (event, out, pending) => {
+  const done = (event, out, pending = []) => {
     bumpState(opts.stateDir, (st) => {
       if (event === 'guard_block') st.blocks = (st.blocks || 0) + 1;
-      tally(st, event);
+      if (event) tally(st, event);
       if (event === 'guard_allow') {
         // The agent ran what a block told it to (the named safe version, or the suggested name): a fix taken.
         const hit = pub.map((s) => [fixKey(s.name, exactVersion(s.version)), fixKey(s.name)]).flat().find((k) => st.fixPending[k]);
         if (hit) { delete st.fixPending[hit]; tally(st, 'guard_fix_taken'); }
       }
-      if (pending) st.fixPending[pending] = Date.now();
+      for (const p of pending) st.fixPending[p] = Date.now();
     });
     verdicts.save();
     return out;
   };
-  try {
-    for (const spec of pub) {
-      current = spec.name;
-      const r = await checkPackage(spec, { ...opts, cache, verdicts, notPublic, deadline });
-      if (!r) continue;
-      if (r.kind === 'private') {
-        return done('guard_ask', {
-          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
-            `${pad('Not public')}${r.name} isn't on public npm (private, or a typo)`,
-            `${pad('Why')}allow it if it's your private package; nothing was installed`,
-          ].join('\n') },
-          systemMessage: `Kleronic: ${r.name} isn't on public npm; allow it if it's yours`,
-        });
-      }
-      let fixCmd, why, head, pending;
-      if (r.kind === 'missing') {
-        head = `${r.name} does not exist on npm (likely typo)`;
-        fixCmd = r.suggestion ? command.replace(r.name, r.suggestion) : undefined;
-        if (r.suggestion) pending = fixKey(r.suggestion);
-        why = 'nonexistent names are a slopsquatting risk; nothing was installed';
-      } else if (r.kind === 'malware') {
-        head = `${r.name} is flagged as malware (${r.id})`;
-        why = 'known malicious package; nothing was installed';
-      } else {
-        head = `${r.name}@${r.version} has a ${r.sev === 'CRITICAL' ? 'Critical' : 'High'} ${r.id}`;
-        const major = `${parseVer(r.version)?.major ?? '?'}.x`;
-        if (r.fix.kind === 'none') {
-          // Nothing to run instead, so not a block (plan: blocks name the safe version); the person decides.
-          return done('guard_ask', {
-            hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
-              `${pad('No fix')}${head}`,
-              `${pad('Why')}every ${r.name} version has a High or Critical advisory`,
-              `${pad('Allow')}only if you accept that risk; nothing was installed`,
-            ].join('\n') },
-            systemMessage: `Kleronic: no version of ${r.name} is clear of High and Critical advisories`,
-          });
-        }
-        if (r.fix.kind === 'fix') {
-          fixCmd = command.replace(new RegExp(`${r.name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}(@\\S+)?`), `${r.name}@${r.fix.version}`);
-          pending = fixKey(r.name, r.fix.version);
-          why = `${{
-            same: `lowest ${major} with no High or Critical advisory`,
-            older: `nearest safe ${major} (none at or above ${r.version})`,
-            major: `no safe ${major}; lowest safe version overall`,
-            'older-major': `no safe ${major} or newer; nearest safe version`,
-          }[r.fix.tier]}; nothing was installed`;
-        } else {
-          // The requested version is known to be affected; which version is safe isn't. No version is guessed: any
-          // version the agent tries next goes through this check again.
-          why = `no safe version checked: ${r.fix.why}; nothing was installed`;
-        }
-      }
-      const reason = [`${pad('Blocked')}${head}`, ...(fixCmd ? [`${pad('Run')}${fixCmd}`] : []), `${pad('Why')}${why}`].join('\n');
-      return done('guard_block', {
-        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
-        systemMessage: `Kleronic blocked ${r.name}: ${r.kind === 'missing' ? 'not on npm' : r.kind === 'malware' ? 'malware' : r.id}`,
-      }, pending);
-    }
-  } catch {
-    // Fails closed to a question, not a block: a registry or advisory service that didn't answer leaves the package
-    // unchecked, and an unchecked add is never let through as if clean (2 Dec). The person decides; nothing is installed yet.
-    return done('guard_ask', {
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: [
-        `${pad('Unchecked')}couldn't check advisories for ${current}`,
-        `${pad('Why')}npm or OSV didn't answer in time; nothing was installed`,
-      ].join('\n') },
-      systemMessage: `Kleronic couldn't check advisories for ${current}`,
-    });
-  }
-  return pub.length ? done('guard_allow', null) : null;
-}
+  const nothing = edit ? 'nothing was written' : 'nothing was installed';
+  const codex = isCodex(input);
+  // Codex has no "ask": it marks the hook failed and runs the command. There the question is said instead, to the person and the
+  // agent, and the call goes on.
+  const decide = (permissionDecision, lines, systemMessage) => (codex && permissionDecision === 'ask' ? { systemMessage: `${systemMessage}. Codex can't stop to ask, so it went ahead`,
+    hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: [...lines.filter(([k]) => k !== 'Allow').map(([k, t]) => `${pad(k)}${t.replace(/; nothing was (?:installed|written)/, '')}`), `${pad('Note')}Codex can't stop to ask, so this went ahead: tell the builder what wasn't checked`].join('\n') } } : { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision, permissionDecisionReason: lines.map(([k, t]) => `${pad(k)}${t}`).join('\n') }, systemMessage });
+  const shown = (x) => sayText(x, 60);
+  const rows = results.map((r, i) => ({ r, ...all[i] }));
+  const of = (k) => rows.filter(({ r }) => r?.kind === k);
 
-/** Runs `fn` over `items`, `n` at a time, in order of results. */
-async function pool(items, n, fn) {
-  const out = new Array(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); } }));
-  return out;
+  // Blocks first, all of them in one answer, so an agent fixes a command once. In a manifest or an npx run a name npm doesn't have
+  // is blocked only when an established package is spelt almost the same: otherwise it may be a local package or a command
+  // installed globally, and npm refuses it anyway.
+  const noFix = of('cve').filter(({ r }) => r.fix.kind === 'none');
+  const blocks = rows.filter(({ r, g, spec }) => r && (r.kind === 'malware' || (r.kind === 'missing' && !spec.soft && (!g.soft || r.suggestion)) || (r.kind === 'cve' && r.fix.kind !== 'none')));
+  if (blocks.length) {
+    let fixed = command;
+    const pending = [], why = [], use = [];
+    for (const { r, spec, g } of blocks) {
+      const to = r.kind === 'missing' ? r.suggestion : r.kind === 'cve' && r.fix.kind === 'fix' ? `${r.name}@${r.fix.version}` : undefined;
+      if (to && r.kind === 'missing') pending.push(fixKey(to)); else if (to) pending.push(fixKey(r.name, r.fix.version));
+      // A name in a package.json's text isn't a command argument: its line is given instead.
+      if (!g.manifest) fixed = to && fixed !== undefined ? replaceSpec(fixed, spec, to) : undefined;
+      if (to && g.manifest) use.push(r.kind === 'missing' ? `"${to}"` : `"${r.name}": "${r.fix.version}"`);
+      why.push(r.kind === 'missing' ? `nonexistent names are a slopsquatting risk; ${nothing}` : r.kind === 'malware' ? `known malicious package; ${nothing}`
+        // The requested version is known to be affected; which version is safe isn't. No version is guessed: any version the
+        // agent tries next goes through this check again.
+        : r.fix.kind === 'fix' ? `${fixWhy(r.version, r.fix)}; ${nothing}` : `no safe version checked: ${r.fix.why}; ${nothing}`);
+    }
+    // A command is only offered when it clears every block and nothing in it is without a safe version.
+    if (noFix.length || blocks.every(({ g }) => g.manifest) || use.length) fixed = undefined;
+    const first = blocks[0].r;
+    return done('guard_block', decide('deny', [
+      ...blocks.map(({ r }) => ['Blocked', r.kind === 'missing' ? `${r.name} does not exist on npm (likely typo)` : r.kind === 'malware' ? `${r.name} is flagged as malware (${r.id})` : `${r.name}@${r.version} has a ${sevName(r.sev)} ${r.id}`]),
+      ...noFix.map(({ r }) => ['No fix', `${r.name}@${r.version} has a ${sevName(r.sev)} ${r.id}, and so does every version`]),
+      ...[...new Set(use)].map((u) => ['Use', u]), ...(fixed ? [['Run', fixed]] : []),
+      ...[...new Set(why)].map((w) => ['Why', w]),
+    ], `Kleronic blocked ${first.name}: ${first.kind === 'missing' ? 'not on npm' : first.kind === 'malware' ? 'malware' : first.id}${blocks.length > 1 ? ` (+${blocks.length - 1} more)` : ''}`), pending);
+  }
+  // Then every question at once: one about a private name must never stand in front of another package's (audit 22 Dec).
+  const asks = [];
+  if (noFix.length) {
+    // Nothing to run instead, so not a block (plan: blocks name the safe version); the person decides.
+    const { r } = noFix[0], more = noFix.slice(1);
+    asks.push({ lines: [...noFix.map((x) => ['No fix', `${x.r.name}@${x.r.version} has a ${sevName(x.r.sev)} ${x.r.id}`]), ['Why', `every ${more.length ? 'version of each' : `${r.name} version`} has a High or Critical advisory`],
+      ['Allow', `only if you accept that risk; ${nothing}`]], says: `no version of ${noFix.map((x) => x.r.name).join(', ')} is clear of High and Critical advisories` });
+  }
+  const priv = of('private').map(({ r }) => r.name);
+  if (priv.length && !edit) {
+    asks.push({ lines: [['Not public', `${priv.join(', ')} ${priv.length > 1 ? "aren't" : "isn't"} on public npm (private, or a typo)`], ['Why', `allow it if ${priv.length > 1 ? "they're your private packages" : "it's your private package"}; nothing was installed`]],
+      says: `${priv.join(', ')} ${priv.length > 1 ? "aren't" : "isn't"} on public npm; allow it if it's yours` });
+  }
+  if (withheld.length) {
+    const kept = withheld.filter((n) => !went.has(n)), sent = withheld.filter((n) => went.has(n)), many = withheld.length > 1;
+    asks.push({ lines: [...(kept.length ? [['Unchecked', `${kept.join(', ')} ${kept.length > 1 ? "weren't" : "wasn't"} looked up; no name of ${kept.length > 1 ? 'theirs' : 'it'} was sent`]] : []),
+      ...(sent.length ? [['Unchecked', `${sent.join(', ')}: npm was asked about the name${sent.length > 1 ? 's' : ''}, but not for certain about what this installs`]] : []),
+      ['Why', `which registry ${many ? 'they come' : 'it comes'} from can't be told; ${nothing}`]],
+      says: `${many ? `${withheld.length} packages weren't` : `${withheld[0]} wasn't`} checked: which registry ${many ? 'they come' : 'it comes'} from can't be told` });
+  }
+  if (refused.size) {
+    const files = [...refused].map((f) => shown(relative(cwd, f) || f)), many = files.length > 1;
+    asks.push({ lines: [['Not read', files.slice(0, 4).join(', ') + (files.length > 4 ? ` (+${files.length - 4} more)` : '')], ['Why', `${many ? "they aren't plain files" : "it isn't a plain file"}, or ${many ? 'are' : 'is'} too big or closed to read, so what this installs wasn't fully checked; ${nothing}`]],
+      says: `${files[0]} couldn't be read, so what this installs wasn't fully checked` });
+  }
+  if (unread.length) {
+    asks.push({ lines: [['Unread', unread.map(shown).join(', ')], ['Why', "this installs something that can't be read before it runs, so it wasn't checked; nothing was installed"], ['Allow', 'if you know what it installs, or have it run again with the names written out']],
+      says: `this installs something that can't be read before it runs (${shown(unread[0])})` });
+  }
+  if (remote.length) {
+    asks.push({ lines: [['Unchecked', `${remote.map(shown).join(', ')} ${remote.length > 1 ? "don't" : "doesn't"} come from npm`], ['Why', 'no advisory covers code from a URL or a git repo; allow it if you trust the source; nothing was installed']],
+      says: `${remote.length > 1 ? `${remote.length} packages don't` : "a package here doesn't"} come from npm, so it can't be checked` });
+  }
+  // Fails closed to a question, not a block: a registry or advisory service that didn't answer leaves the package
+  // unchecked, and an unchecked add is never let through as if clean (2 Dec). The person decides; nothing is installed yet.
+  const un = of('unchecked');
+  const unplaced = un.filter(({ r }) => r.why === 'version');
+  if (unplaced.length) {
+    const which = unplaced.map(({ spec }) => `${spec.name}${spec.version ? `@${sayVersion(spec.version)}` : ''}`).join(', ');
+    asks.push({ lines: [['Unchecked', which], ['Why', `npm lists no published version that matches, so there is nothing to check; ${nothing}`]], says: `npm lists no published version of ${which}`, soft: true });
+  }
+  const other = un.filter(({ r }) => r.why !== 'osv' && r.why !== 'version');
+  const osv = un.some(({ r }) => r.why === 'osv');
+  if (other.length || (osv && !told)) {
+    const list = other.length ? other : un.filter(({ r }) => r.why === 'osv');
+    const which = `${list[0].r.name}${list.length > 1 ? ` (+${list.length - 1} more)` : ''}`;
+    if (osv) tellOsv(input.session_id, opts.stateDir);
+    asks.push({ lines: [['Unchecked', `couldn't check advisories for ${which}`],
+      ['Why', other.length ? "npm or OSV didn't answer in time; nothing was installed" : `OSV can't be reached; nothing was installed${input.session_id ? '. Said once: later installs this session go through without an advisory check while it stays unreachable' : ''}`]],
+    says: `couldn't check advisories for ${which}`, soft: true });
+  }
+  if (asks.length) {
+    // An edit installs nothing, so one that only couldn't be checked is told, not asked.
+    if (edit && asks.every((a) => a.soft)) return done(null, { systemMessage: `Kleronic${/^couldn't/.test(asks[0].says) ? '' : ':'} ${asks[0].says} in package.json` });
+    return done('guard_ask', decide('ask', asks.flatMap((a) => a.lines), `Kleronic${/^couldn't/.test(asks[0].says) ? '' : ':'} ${asks.map((a) => a.says).join('; ')}`));
+  }
+  return done(osv || untold.size ? null : 'guard_allow', null);
 }
 
 /** The first card's sign-in line: only what signing in gives today (apps/mcp/src/features.test.ts checks it). */
@@ -865,7 +919,7 @@ export const CARD_MAX_VULNS = 5;
 // ---------- session-start card (2.1) ----------
 
 const STACK = [
-  ['expo', (v) => `Expo ${String(v).replace(/^[~^]/, '').split('.')[0]}`],
+  ['expo', (v) => `Expo ${/^[~^=v]?(\d{1,3})(?=[.\s]|$)/.exec(v)?.[1] ?? ''}`.trim()],
   ['next', () => 'Next.js'], ['@supabase/supabase-js', () => 'Supabase'], ['firebase', () => 'Firebase'],
   ['react-native-purchases', () => 'RevenueCat'], ['posthog-react-native', () => 'PostHog'], ['posthog-js', () => 'PostHog'],
   ['@sentry/react-native', () => 'Sentry'], ['stripe', () => 'Stripe'], ['@clerk/clerk-expo', () => 'Clerk'],
@@ -874,12 +928,13 @@ const STACK = [
 /** Direct dependencies with the exact versions their lockfile installed (lockfiles.mjs: npm, pnpm, yarn, text bun;
  *  in a monorepo, the workspace root's). A package the lockfile resolved from a non-public registry is marked private. */
 export function readManifest(dir) {
-  const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-  const deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) };
+  const pj = readJson(join(dir, 'package.json')) ?? {};
+  // A key that isn't a package name isn't a dependency, and its text never goes further than this line.
+  const deps = Object.fromEntries(Object.entries({ ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }).filter(([n, v]) => isName(n) && typeof v === 'string'));
   const lock = lockVersions(dir, deps);
   const priv = new Set(lock.private);
-  const list = Object.entries(deps).map(([name, range]) => ({ name, version: lock.versions[name], range, ...(priv.has(name) ? { private: true } : {}) }));
-  return { appName: String(pj.name || 'this app'), deps, list, lockfile: lock.kind, ...(lock.tooBig ? { tooBig: true } : {}) };
+  const list = Object.entries(deps).map(([name, range]) => ({ name, version: exactVersion(lock.versions[name]) ?? undefined, range, ...(priv.has(name) ? { private: true } : {}) }));
+  return { appName: isName(pj.name) ? pj.name.slice(0, 60) : 'this app', deps, list, lockfile: lock.kind, ...(lock.tooBig ? { tooBig: true } : {}) };
 }
 
 export async function sessionCard(input, opts = {}) {
@@ -888,6 +943,7 @@ export async function sessionCard(input, opts = {}) {
   const flushed = flushCounts({ stateDir: opts.stateDir, fetch: opts.fetch || fetch, url: opts.url, ms: 1500, env: opts.env });
   if (!existsSync(join(dir, 'package.json'))) { await flushed; return null; }
   const t0 = Date.now();
+  refused.clear();
   // Every network step fits inside the SessionStart hook's 15 s limit, with room to print: each request gets at most
   // what's left of this budget, and whatever didn't answer in it is reported as unchecked.
   const deadline = t0 + (opts.budgetMs || 12000);
@@ -896,15 +952,19 @@ export async function sessionCard(input, opts = {}) {
   // The local record (history.mjs) reads git on this machine while the network checks run; it sends nothing.
   const st0 = readState(opts.stateDir);
   const record = st0.quiet || st0.muted.includes('record') ? Promise.resolve(null)
-    : localRecord(dir, { stateDir: opts.stateDir, ...(opts.now ? { now: opts.now } : {}) }).catch(() => null);
-  const conf = opts.conf || loadRegistryConf(dir);
+    // Never waited for past the card's own time: a repo's git config can make git slow.
+    : Promise.race([localRecord(dir, { stateDir: opts.stateDir, ...(opts.now ? { now: opts.now } : {}) }).catch(() => null), new Promise((done) => { setTimeout(done, left(10000), null).unref(); })]);
   const f = opts.fetch || fetch;
   const ms = opts.ms || 8000;
   // The live credits list (at most once a day; session-start.mjs passes refreshCredits here), alongside the advisory checks.
   const credits = opts.programs || st0.quiet || st0.muted.includes('credits') || !opts.refreshCredits ? Promise.resolve(false)
     : opts.refreshCredits({ stateDir: opts.stateDir, fetch: f, ms: left(2500) }).catch(() => false);
+  // This workspace's own packages are local whatever the lockfile says (review B2).
+  const own = new Set((workspaceOf(dir)?.members ?? []).map((m) => m.name));
+  for (const d of list) if (own.has(d.name)) d.private = true;
   const versioned = list.filter((d) => d.version && !d.private);
-  const cfgPub = publicOnly(versioned, conf, opts.publicSnapshot);
+  // The guard's own rule: a name leaves only when the project's package manager asks public npm, or it is on a public list.
+  const { pub: cfgPub, withheld: untold, registry } = await sendable({ dir, specs: versioned, visited: [], tool: 'project', card: true }, dir, { ...opts, session: input?.session_id });
   // Only names npm shows to anyone go to OSV (review M1: private scopes hosted on npm itself look public to every
   // config and lockfile). Not public: skipped as private. No answer: never sent, reported as unchecked.
   const cache = opts.cache || visibilityCache(input?.session_id, opts.stateDir);
@@ -912,9 +972,9 @@ export async function sessionCard(input, opts = {}) {
   const pub = cfgPub.filter((d) => vis[d.name] === 'public');
   const npmUnknown = cfgPub.filter((d) => vis[d.name] === 'unknown').map((d) => d.name);
   // Private: the lockfile says so, a registry config maps it off npm, or npm doesn't show it anonymously.
-  const privCount = list.filter((d) => d.private).length + (versioned.length - cfgPub.length) + cfgPub.filter((d) => vis[d.name] === 'private').length;
+  const privCount = list.filter((d) => d.private).length + (versioned.length - cfgPub.length - untold.length) + cfgPub.filter((d) => vis[d.name] === 'private').length;
   const noVersion = list.filter((d) => !d.version && !d.private).length;
-  const stack = [...new Set(STACK.filter(([n]) => deps[n]).map(([n, f]) => f(deps[n])))];
+  const stack = [...new Set(STACK.filter(([n]) => Object.hasOwn(deps, n)).map(([n, f]) => f(deps[n])))];
   const fix = [];
   // Packages with advisories whose details didn't all load (timeout, error, 404) or weren't read: unknown, never clear.
   // 2 Dec: one timed-out detail read printed "no High or Critical advisories" for axios 1.7.2 while the guard blocked it.
@@ -923,13 +983,15 @@ export async function sessionCard(input, opts = {}) {
   // Nothing to send (no lockfile versions, or no public packages): OSV isn't asked, and the card says why rather than
   // blaming OSV (7 Dec: a project without package-lock.json read "OSV didn't answer" on a working network). bun.lockb is
   // binary and never parsed: the card says so rather than guessing versions.
-  const skip = !list.length ? 'nothing to check: no dependencies'
+  const skip = !list.length && refused.size ? "couldn't check advisories: package.json couldn't be read"
+    : !list.length ? 'nothing to check: no dependencies'
     : !list.some((d) => d.version || d.private) ? (lockfile === 'bun.lockb' ? "couldn't check advisories: bun.lockb is binary, versions not read"
-      : tooBig ? "couldn't check advisories: lockfile over 128 MiB, not read" : "couldn't check advisories: no lockfile versions to check")
+      : tooBig ? "couldn't check advisories: the lockfile couldn't be read" : "couldn't check advisories: no lockfile versions to check")
+    : !pub.length && !npmUnknown.length && untold.length ? "couldn't check advisories: the registry here can't be told"
     : !pub.length && !npmUnknown.length ? 'nothing to check: no public registry packages'
     : !pub.length ? "couldn't check advisories: npm didn't answer" : null;
   // What the check didn't cover, so the count never reads as the whole project (review M3).
-  const skipped = [privCount && `${privCount} private`, noVersion && `${noVersion} with no registry version`].filter(Boolean).join(', ');
+  const skipped = [privCount && `${privCount} private`, untold.length && `${untold.length} whose registry can't be told`, noVersion && `${noVersion} with no registry version`].filter(Boolean).join(', ');
   if (!skip) try {
     const r = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: pub.map((d) => ({ package: { name: d.name, ecosystem: 'npm' }, version: d.version })) }) }, left(ms));
     const results = r.body?.results;
@@ -990,8 +1052,9 @@ export async function sessionCard(input, opts = {}) {
     // Private names are named nowhere, not even here: a count only.
     ...(skipped && list.some((d) => d.version || d.private) ? [`${pad('Skipped')}${skipped}: not checked`] : []),
     ...recordLines,
-    `${pad('Guard')}on · blocks fakes, malware, fixable High CVEs · clean adds silent`,
-    `${pad('Sent')}package names and versions, usage counts. No code, no chats.`,
+    // What is true here: the guard looks up every package only where the project asks public npm.
+    `${pad('Guard')}on · ${{ public: 'blocks fakes, malware, fixable High CVEs · clean adds silent', private: 'private registry here: checks only names known to be public' }[registry] ?? "registry unclear here: says so for names it can't check"}`,
+    `${pad('Sent')}${registry === 'public' ? 'package' : 'publicly known'} names and versions${st0.countsOff || dntOn(opts.env) ? '' : ', usage counts'}. No code, no chats.`,
   ];
   const st = readState(opts.stateDir);
   // The card never asks (founder-plugin.md 1): what sign-in unlocks is named once, in the first session, and only once
@@ -1003,7 +1066,8 @@ export async function sessionCard(input, opts = {}) {
   }
   // One startup program per session at most, each program once ever (F7); signed in, the server tags the window.
   await credits;
-  const credit = creditMoment(stackPairs(Object.keys(deps), dir), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, width: 11 });
+  // The first session's card already carries the welcome lines: a credit waits for the second, so the card fits a screen.
+  const credit = !st.firstShown ? null : creditMoment(stackPairs(Object.keys(deps), dir), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, width: 11 });
   if (credit) {
     lines.push(...credit.lines);
     await reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: left(1500) });
@@ -1068,21 +1132,27 @@ export function stateFile(sessionId, dir = tmpdir()) {
   return join(dir, `kleronic-hint-${createHash('sha256').update(String(sessionId || 'none')).digest('hex').slice(0, 16)}.json`);
 }
 
-export function promptHint(input, { stateDir = tmpdir(), home } = {}) {
+/** The hint's categories that have a published figure to hand back. The others matched here (email, analytics, vector,
+ *  queue, pricing) had none in the week of 7 Dec 2026, so a hint only sent the agent to an empty answer. */
+export const HINTED = new Set(['auth', 'database', 'payments', 'ai_sdk', 'hosting']);
+/** KLERONIC_HINT=off silences the hint for one run: evals/founder-plugin runs both ways to settle whether it earns its
+ *  place beside the skill (audit 22 Dec, finding 10). */
+export function promptHint(input, { stateDir = tmpdir(), home, env = process.env } = {}) {
+  if (env.KLERONIC_HINT === 'off') return null;
   const cat = matchCategory(String(input?.prompt || ''));
-  if (!cat) return null;
+  if (!cat || !HINTED.has(cat)) return null;
   const st = readState(home);
   if (st.quiet || st.muted.includes('advise')) return null;
   const file = stateFile(input?.session_id, stateDir);
   let seen = [];
   try { seen = JSON.parse(readFileSync(file, 'utf8')); } catch { seen = []; }
   if (!Array.isArray(seen)) seen = Array.isArray(seen?.seen) ? seen.seen : [];
-  if (seen.includes(cat) || cat === 'pricing') return null; // no pricing cells yet: nothing to consult
+  if (seen.includes(cat)) return null;
   // `open`: a hint waits for a kleronic_advise call in this session (hint_followed, recordAsk), so precision is counted.
   try { mkdirSync(stateDir, { recursive: true }); writeFileSync(file, JSON.stringify({ seen: [...seen, cat], open: true })); } catch { /* fail open */ }
   bumpState(home, (st) => tally(st, 'hint_shown'));
   const label = cat === 'ai_sdk' ? 'AI model or SDK' : cat;
-  return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like ${/^[aeiou]/i.test(label) ? 'an' : 'a'} ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat === 'vector' ? 'vector-db' : cat === 'queue' ? 'jobs' : cat} and the stack from the Kleronic context line.` } };
+  return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like ${/^[aeiou]/i.test(label) ? 'an' : 'a'} ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat} and the stack from the Kleronic context line.` } };
 }
 
 // ---------- local state (founder-plugin.md section 4): counts and ask dates only, never names or text ----------
@@ -1156,7 +1226,7 @@ export function hostingPairs(dir) {
 /** The app's stack pairs: its dependencies' taxonomy pairs in manifest order, then its hosting. */
 export function stackPairs(depNames, dir) {
   const c = choices();
-  return [...new Set([...depNames.map((n) => c[n]).filter(Boolean), ...(dir ? hostingPairs(dir) : [])])];
+  return [...new Set([...depNames.filter((n) => Object.hasOwn(c, n)).map((n) => c[n]), ...(dir ? hostingPairs(dir) : [])])];
 }
 
 /** One line the agent reads (and passes to Kleronic's tools): stack vendor slugs, ask state, ledger counts. */
@@ -1352,7 +1422,7 @@ const VER = /^[~^=v]?[0-9][0-9A-Za-z.+-]{0,40}$/;
 export function priorVersions(specs, dir) {
   const c = choices();
   let deps = {};
-  try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); deps = { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return {}; }
+  deps = manifestDeps(dir);
   const wanted = Object.fromEntries(specs.filter(({ name }) => c[name] && deps[name]).map(({ name }) => [name, deps[name]]));
   const lock = Object.keys(wanted).length ? lockVersions(dir, wanted) : { versions: {}, private: [] };
   const out = {};
@@ -1365,7 +1435,8 @@ export function priorVersions(specs, dir) {
 }
 /** The project's direct dependencies ({ name: range }), or {} without a readable package.json. */
 function manifestDeps(dir) {
-  try { const pj = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); return { ...(pj.dependencies || {}), ...(pj.devDependencies || {}) }; } catch { return {}; }
+  const pj = readJson(join(dir, 'package.json'));
+  return { ...(pj?.dependencies || {}), ...(pj?.devDependencies || {}) };
 }
 /** Drops names the project's lockfile shows were installed from a non-public registry (a yarn, bun or npm lockfile
  *  records where each package came from), so a private name never leaves even when no registry config names it. */
@@ -1385,9 +1456,9 @@ function writePending(dir, p) {
   try { mkdirSync(stateDirOf(dir), { recursive: true }); if (Object.keys(p).length) writeFileSync(pendingPath(dir), JSON.stringify(p)); else rmSync(pendingPath(dir), { force: true }); } catch { /* fail open */ }
 }
 /** Guard PreToolUse: keep the prior versions under the command's SHA-256 for 10 minutes. */
-export function stashBefore(command, specs, dir, stateDir, now = Date.now()) {
+export const stashBefore = (command, specs, dir, stateDir, now) => stash(command, priorVersions(specs, dir), stateDir, now);
+function stash(command, before, stateDir, now = Date.now()) {
   try {
-    const before = priorVersions(specs, dir);
     const p = readPending(stateDir, now);
     if (Object.keys(before).length) p[cmdKey(command)] = { at: now, before };
     writePending(stateDir, p);
@@ -1401,25 +1472,27 @@ export function takeBefore(command, stateDir, now = Date.now()) {
   return hit?.before && typeof hit.before === 'object' ? Object.fromEntries(Object.entries(hit.before).filter(([, v]) => VER.test(String(v)))) : undefined;
 }
 
+/** `guarded` tells the server the guard already looked up these packages' advisories, so it answers from the record alone. */
 /** The guard's field line (2.2): PostToolUse after an install ran. Only stack-choice names leave the machine, and only
  *  public ones; upgrades carry the version they came from. Silent on timeout or error: the security check already ran
  *  before the install (PreToolUse), and this line is information, never a gate. */
 export async function fieldLine(input, opts = {}) {
-  if (input?.tool_name !== 'Bash') return null;
+  const shell = shellOf(input, opts.platform);
+  if (!shell) return null;
   const command = String(input.tool_input?.command || '');
-  const specs = parseInstall(command);
-  if (!specs.length) return null;
+  const cwd = input.cwd || process.cwd();
+  const groups = (commandAdds(command, cwd, shell)?.groups ?? []).filter((g) => !g.run && g.specs.length);
+  if (!groups.length) return null;
   const before = opts.before ?? takeBefore(command, opts.stateDir, opts.now);
   const st = readState(opts.stateDir);
   if (st.quiet) return null;
   const fieldOn = !st.muted.includes('guard_line');
-  const dir = input.cwd || process.cwd();
-  const conf = opts.conf || loadRegistryConf(dir);
   const c = choices();
   // The version installed: the spec's own when it names one, else what the lockfile now resolves. The version it came
-  // from was stashed by the guard before the command ran (stashBefore).
-  const pub = withoutLockPrivate(publicOnly(specs, conf, opts.publicSnapshot).filter((s) => c[s.name]), dir).slice(0, 20);
-  const after = priorVersions(pub, dir);
+  // from was stashed by the guard before the command ran (stash).
+  const each = await Promise.all(groups.map(async (g) => ({ at: g.dir ?? cwd, pub: (await sendable({ ...g, specs: g.specs.filter((s) => Object.hasOwn(c, s.name)) }, cwd, { ...opts, listed: true })).pub })));
+  const pub = [...new Map(each.flatMap((g) => g.pub).map((s) => [s.name, s])).values()].slice(0, 20);
+  const after = Object.assign({}, ...each.map((g) => priorVersions(g.pub, g.at)));
   const pkgs = pub.map((s) => {
     const version = s.version && /^\d/.test(s.version) ? s.version : after[s.name] && /^\d/.test(after[s.name]) ? after[s.name] : undefined;
     return { name: s.name, ...(version ? { version } : {}), ...(before?.[s.name] ? { upgrade_from: before[s.name] } : {}) };
@@ -1430,7 +1503,7 @@ export async function fieldLine(input, opts = {}) {
   const credit = creditMoment(pkgs.map((p) => c[p.name]), { stateDir: opts.stateDir, now: opts.now, programs: opts.programs, added: true, width: 14 });
   const [a] = await Promise.all([
     fieldOn ? getJson(f, opts.url || MCP_URL, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, opts.url || MCP_URL) },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_check_packages', arguments: { packages: pkgs } } }) }, opts.ms || 250)
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_check_packages', arguments: { packages: pkgs, guarded: true } } }) }, opts.ms || 250)
       .then((r) => (Array.isArray(r.body?.result?.structuredContent?.lines) ? r.body.result.structuredContent : null), () => null) : null,
     credit ? reportCreditShown(credit.match, { stateDir: opts.stateDir, fetch: f, url: opts.url, ms: opts.ms || 250 }) : null,
   ]);
@@ -1443,7 +1516,7 @@ export async function fieldLine(input, opts = {}) {
   return { systemMessage: `Kleronic: ${msg}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
 }
 const r2text = (a) => [
-  ...a.lines.slice(0, 6).map((l) => (l.state === 'published' && l.fig ? `${l.label}: ${Math.round(l.fig.value * 100)}% (${Math.round(l.fig.ci[0] * 100)}–${Math.round(l.fig.ci[1] * 100)}%, n ${l.fig.n}, to ${l.fig.period[1]})` : `${l.label}: held, not enough shipped apps yet`)),
+  ...a.lines.slice(0, 6).map((l) => (l.state === 'published' && l.fig ? `${l.label}: ${Math.round(l.fig.value * 100)}% (${Math.round(l.fig.ci[0] * 100)}–${Math.round(l.fig.ci[1] * 100)}%, n ${l.fig.n}, to ${l.fig.period[1]})` : `${l.label}: held, not enough data yet`)),
   ...(a.notes || []).slice(0, 3),
 ].join('\n') || null;
 
@@ -1489,9 +1562,9 @@ export function recordAsk(input, opts = {}) {
 
 // ---------- entry helper ----------
 
-export async function runHook(fn, opts) {
-  let raw = '';
-  for await (const chunk of process.stdin) raw += chunk;
+export async function runHook(fn, opts, read) {
+  let raw = read ?? '';
+  if (read === undefined) for await (const chunk of process.stdin) raw += chunk;
   let out = null;
   try { out = await fn(JSON.parse(raw || '{}'), opts); } catch { out = null; }
   if (out) { delete out.ms; process.stdout.write(JSON.stringify(out)); }

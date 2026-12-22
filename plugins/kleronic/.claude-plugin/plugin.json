@@ -1,7 +1,7 @@
 {
   "name": "kleronic",
-  "version": "0.2.15",
-  "description": "Kleronic: what shipped apps like yours picked, kept and replaced, at every stack choice and install. Guard, field lines and the advisor. Read-only; never writes to your accounts.",
+  "version": "0.2.16",
+  "description": "Kleronic: an install guard for your coding agent, and what agents picked, kept and replaced in public repos at every stack choice. Read-only; never writes to your accounts.",
   "author": {
     "name": "Kleronic"
   },

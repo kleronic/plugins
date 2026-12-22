@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { program } from './safe.mjs';
 
 // ---------- attribution: the history read's rules (packages/attribution), from a byte-identical agents.json ----------
 
@@ -131,15 +132,18 @@ export function parseSpecs(path, text) {
 
 // ---------- git ----------
 
-const GIT_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1' };
-const GIT_C = ['-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', '-c', 'log.showSignature=false', '-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'log.mailmap=false'];
+const GIT_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: 'none' };
+const GIT_C = ['-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', '-c', 'log.showSignature=false', '-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'log.mailmap=false', '-c', 'safe.bareRepository=explicit', '-c', 'core.hooksPath=/dev/null', '-c', 'core.pager=cat'];
 
-/** One git command; its stdout, or null when git is missing, the folder isn't a repo, or it fails or times out. */
+/** One git command, by the installed git's full path (safe.mjs), with every setting of the repo's own that starts a program or reaches
+ *  a remote turned off; its stdout, or null when git is missing, the folder isn't a repo, or it fails or times out. */
 export function git(cwd, args, { input, buffer = false, ms = 5000 } = {}) {
   return new Promise((resolve) => {
     let child;
+    const exe = program('git', cwd);
+    if (!exe) { resolve(null); return; }
     try {
-      child = execFile('git', [...GIT_C, ...args], { cwd, env: { ...process.env, ...GIT_ENV }, maxBuffer: 512 << 20, timeout: ms, windowsHide: true, encoding: buffer ? 'buffer' : 'utf8' },
+      child = execFile(exe, [...GIT_C, ...args], { cwd, env: { ...process.env, ...GIT_ENV }, maxBuffer: 128 << 20, timeout: ms, windowsHide: true, encoding: buffer ? 'buffer' : 'utf8' },
         (err, out) => resolve(err ? null : out));
     } catch { resolve(null); return; }
     child.on('error', () => resolve(null));
@@ -204,8 +208,8 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
   const since = windowStart(now);
   const sinceArg = `--since=${new Date(since).toISOString()}`;
   const [all, man, base] = await Promise.all([
-    git(p.top, ['log', '--no-show-signature', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H %P${US}%ct${US}%ae${US}%an${US}%ce${US}%B`, 'HEAD', '--']),
-    p.paths.length ? git(p.top, ['log', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H`, '--name-only', 'HEAD', '--', ...p.paths]) : '',
+    git(p.top, ['log', '--no-show-signature', '--no-ext-diff', '--no-textconv', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H %P${US}%ct${US}%ae${US}%an${US}%ce${US}%B`, 'HEAD', '--']),
+    p.paths.length ? git(p.top, ['log', '--no-ext-diff', '--no-textconv', sinceArg, `--max-count=${MAX_COMMITS}`, `--format=${RS}%H`, '--name-only', 'HEAD', '--', ...p.paths]) : '',
     git(p.top, ['rev-list', '-1', `--before=${new Date(since).toISOString()}`, 'HEAD']),
   ]);
   if (all == null) return null;
@@ -216,8 +220,8 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
     if (!rec) continue;
     const f = rec.split(US);
     const [oid, ...parents] = f[0].trim().split(' ');
-    const message = f.slice(5).join(US);
-    commits.set(oid, { oid, parents, t: Number(f[1]) * 1000, agent: agentKey({ message, authorEmail: f[2], authorName: f[3], committerEmail: f[4] }), reverts: [...message.matchAll(new RegExp(RULES.revert, 'gi'))].map((m) => m[1].toLowerCase()) });
+    const message = f.slice(5).join(US).slice(0, 20000).split('\n').map((l) => l.slice(0, 1000)).join('\n'); // a trailer is short; a crafted message isn't
+    commits.set(oid, { oid, parents, t: Number(f[1]) * 1000, agent: agentKey({ message, authorEmail: f[2]?.slice(0, 320), authorName: f[3]?.slice(0, 320), committerEmail: f[4]?.slice(0, 320) }), reverts: [...message.matchAll(new RegExp(RULES.revert, 'gi'))].map((m) => m[1].toLowerCase()) });
   }
 
   // Manifest commits and the paths each touched; the text of each at the window start, each commit and each tag.
@@ -459,7 +463,9 @@ function changeText(x) {
   // One removed and one added in the same category reads as a swap (choices.json: npm name -> category:vendor).
   if (x.added.length === 1 && x.removed.length === 1 && cat[x.added[0]] && cat[x.removed[0]]?.split(':')[0] === cat[x.added[0]].split(':')[0]) parts.push(`swapped ${x.removed[0]} for ${x.added[0]}`);
   else {
-    const list = (xs) => (xs.length <= 2 ? xs.join(' and ') : `${xs[0]}, ${xs[1]} and ${xs.length - 2} more`);
+    // Names come from the repo's own manifests: one that isn't a package name is never printed (it could write its own line).
+    const name = (n) => (/^[@\w][\w@/.-]{0,213}$/.test(n) ? n : '(unreadable name)');
+    const list = (ns, xs = ns.map(name)) => (xs.length <= 2 ? xs.join(' and ') : `${xs[0]}, ${xs[1]} and ${xs.length - 2} more`);
     if (x.added.length) parts.push(`added ${list(x.added)}`);
     if (x.removed.length) parts.push(`removed ${list(x.removed)}`);
   }

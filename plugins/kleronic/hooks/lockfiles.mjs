@@ -4,8 +4,9 @@
 // Only package names and versions are kept, plus one yes/no per package when the lockfile shows it came from a registry
 // other than the public npm one (so that name never leaves the machine). Nothing else in the file is returned.
 
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join, resolve, dirname, relative, sep } from 'node:path';
+import { alternatives, crowded, readJson, readPlain, refused, there, wildPath } from './safe.mjs';
 
 export const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
 // The public registry and the public mirrors that only copy it (lib.mjs PUBLIC_NPM, review M5).
@@ -14,9 +15,7 @@ const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]{1,60})?$/;
 const MAX_UP = 12;
 /** Lockfiles past this size aren't read (no versions, so nothing is sent and the card says so); configs past 256 KiB
  *  count as pointing off the public registry (lib.mjs). Every reader below is linear in the file's size. */
-const MAX_LOCK_BYTES = 128 * 1024 * 1024;
-const size = (p) => { try { return statSync(p).size; } catch { return 0; } };
-const readSmall = (p, max = 256 * 1024) => (size(p) <= max ? readFileSync(p, 'utf8') : '');
+const MAX_LOCK_BYTES = 32 * 1024 * 1024;
 
 /** The workspace globs a folder declares (package.json "workspaces", array or { packages }, and pnpm-workspace.yaml's
  *  packages list), or null when it declares none. */
@@ -24,7 +23,7 @@ const workspaceGlobs = (d) => {
   const globs = [];
   let declared = false;
   try {
-    const ws = JSON.parse(readSmall(join(d, 'package.json'))).workspaces;
+    const ws = readJson(join(d, 'package.json'))?.workspaces;
     const list = Array.isArray(ws) ? ws : Array.isArray(ws?.packages) ? ws.packages : null;
     if (ws) declared = true;
     if (list) globs.push(...list.filter((g) => typeof g === 'string'));
@@ -32,7 +31,7 @@ const workspaceGlobs = (d) => {
   if (existsSync(join(d, 'pnpm-workspace.yaml'))) {
     declared = true;
     let inPkgs = false;
-    for (const line of readSmall(join(d, 'pnpm-workspace.yaml')).split(/\r?\n/)) {
+    for (const line of (readPlain(join(d, 'pnpm-workspace.yaml')) ?? '').split(/\r?\n/)) {
       if (/^\S/.test(line)) { inPkgs = /^packages\s*:/.test(line); continue; }
       const m = inPkgs && /^\s+-\s+(.+)$/.exec(line);
       if (m) globs.push(unquote(m[1]));
@@ -40,13 +39,10 @@ const workspaceGlobs = (d) => {
   }
   return declared ? globs : null;
 };
-const globRe = (g) => new RegExp(`^${g.replace(/^\.\//, '').replace(/\/+$/, '').split('/').map((seg) => (seg === '**' ? '.*'
-  : seg.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]'))).join('/')}$`);
 /** Whether `rel` is one of the workspace's members: it matches a glob and no "!" exclusion. */
 const isMember = (globs, rel) => {
-  try {
-    return globs.some((g) => !g.startsWith('!') && globRe(g).test(rel)) && !globs.some((g) => g.startsWith('!') && globRe(g.slice(1)).test(rel));
-  } catch { return false; }
+  const hit = (g) => (alternatives(g.replace(/^\.\//, '')) ?? []).some((x) => wildPath(x, rel)), some = globs.slice(0, 1000);
+  return some.some((g) => !g.startsWith('!') && hit(g)) && !some.some((g) => g.startsWith('!') && hit(g.slice(1)));
 };
 const mtime = (p) => { try { return statSync(p).mtimeMs; } catch { return 0; } };
 const BY_MANAGER = { npm: ['package-lock.json', 'npm-shrinkwrap.json'], pnpm: ['pnpm-lock.yaml'], yarn: ['yarn.lock'], bun: ['bun.lock', 'bun.lockb'] };
@@ -64,10 +60,10 @@ export function findLockfile(dir) {
     // A folder above the project counts only when its workspace lists the project: an unrelated or excluded folder
     // under a monorepo isn't installed from the root lockfile, and its versions there would be someone else's.
     if (d === start || (globs && isMember(globs, rel))) {
-      const found = LOCKFILES.filter((f) => existsSync(join(d, f)));
+      const found = LOCKFILES.filter((f) => there(join(d, f)));
       if (found.length) {
         let pm;
-        try { pm = /^(npm|pnpm|yarn|bun)@/.exec(String(JSON.parse(readSmall(join(d, 'package.json'))).packageManager))?.[1]; } catch { pm = undefined; }
+        try { pm = /^(npm|pnpm|yarn|bun)@/.exec(String(readJson(join(d, 'package.json'))?.packageManager))?.[1]; } catch { pm = undefined; }
         const pref = pm ? found.filter((f) => BY_MANAGER[pm].includes(f)) : [];
         const pool = pref.length ? pref : found;
         let pick = pool.reduce((a, b) => (mtime(join(d, b)) > mtime(join(d, a)) ? b : a));
@@ -89,7 +85,7 @@ const aliasOf = (range) => /^npm:(@?[^@\s]+)@/.exec(String(range))?.[1];
 export function registrySpec(name, range) {
   const r = String(range ?? '').trim();
   if (r.startsWith('npm:')) return aliasOf(r) === name && registrySpec(name, r.slice(4 + name.length + 1));
-  return r.length <= 200 && !/[:/\\]/.test(r) && !/^[.~]/.test(r) && !/\.(?:tgz|tar|tar\.gz)$/i.test(r);
+  return r.length <= 200 && !/[:/\\]/.test(r) && !/^\./.test(r) && !/\.(?:tgz|tar|tar\.gz)$/i.test(r);
 }
 const exact = (v) => {
   const s = String(v ?? '').replace(/^['"]|['"]$/g, '').replace(/\(.*$/, '').replace(/_.*$/, '').trim();
@@ -101,29 +97,42 @@ const exact = (v) => {
  *  kind null when there is no lockfile; 'bun.lockb' with no versions when only the binary lockfile exists; and
  *  tooBig: true, with no versions, when the lockfile is past MAX_LOCK_BYTES and wasn't read (review L4). */
 export function lockVersions(dir, deps) {
+  const { got, ...out } = readLock(dir, deps);
+  for (const [n, g] of Object.entries(got)) {
+    if (g.private) out.private.push(n);
+    else if (exact(g.version)) out.versions[n] = exact(g.version);
+  }
+  return out;
+}
+/** Which of `names` the project's lockfile says it got from public npm. Only npm, yarn 1 and bun lockfiles write that down. */
+export const lockPublic = (dir, names) => Object.entries(readLock(dir, Object.fromEntries(names.map((n) => [n, '']))).got).filter(([, g]) => g.public).map(([n]) => n);
+
+/** The last lockfile read, so one check doesn't read it again for each question. */
+let read0 = { key: '', at: '', text: null };
+function readLock(dir, deps) {
   const lf = findLockfile(dir);
-  const out = { kind: lf?.kind ?? null, versions: {}, private: [] };
+  const out = { kind: lf?.kind ?? null, versions: {}, private: [], got: {} };
   if (!lf || lf.kind === 'bun.lockb') return out;
   // Workspace, local, git and tarball specs aren't registry packages; npm aliases install another name.
   const names = Object.keys(deps || {}).filter((n) => registrySpec(n, deps[n]));
   if (!names.length) return out;
   let text;
-  try { if (size(lf.file) > MAX_LOCK_BYTES) return { ...out, tooBig: true }; text = readFileSync(lf.file, 'utf8'); } catch { return out; }
+  if (read0.key !== lf.file) read0 = { key: lf.file, at: '', text: null };
+  const at = `${mtime(lf.file)}`;
+  if (read0.at !== at) read0 = { key: lf.file, at, text: readPlain(lf.file, MAX_LOCK_BYTES) };
+  if (read0.text && crowded(read0.text)) read0.text = null;
+  text = read0.text;
+  if (text === null) refused.add(lf.file);
+  if (typeof text !== 'string') return { ...out, tooBig: true };
   const read = { 'package-lock.json': npmLock, 'npm-shrinkwrap.json': npmLock, 'pnpm-lock.yaml': pnpmLock, 'yarn.lock': yarnLock, 'bun.lock': bunLock }[lf.kind];
-  let got = {};
-  try { got = read(text, names, deps, lf.rel); } catch { got = {}; }
-  for (const n of names) {
-    const g = got[n];
-    if (!g) continue;
-    if (g.private) out.private.push(n);
-    else if (exact(g.version)) out.versions[n] = exact(g.version);
-  }
+  try { const got = read(text, names, deps, lf.rel); out.got = Object.fromEntries(names.filter((n) => got[n]).map((n) => [n, got[n]])); } catch { /* not a lockfile this reads */ }
   return out;
 }
 
 /** A lockfile's record of where a package came from, when it isn't the public npm registry: another registry, a git
  *  remote (git+ssh:, github:), a local file or folder (file:, ../x). Any such source makes the name private. */
 const privateSrc = (u) => typeof u === 'string' && u !== '' && !PUBLIC_URL.test(u);
+const publicSrc = (u) => typeof u === 'string' && PUBLIC_URL.test(u);
 
 // ---------- package-lock.json / npm-shrinkwrap.json ----------
 
@@ -136,7 +145,7 @@ function npmLock(text, names, _deps, rel) {
     const e = (j.packages && ((rel && j.packages[`${rel}/node_modules/${n}`]) || j.packages[`node_modules/${n}`])) || (!rel && j.dependencies?.[n]);
     if (!e || typeof e !== 'object' || (e.name && e.name !== n)) continue;
     if (e.link) { out[n] = { private: true }; continue; }
-    out[n] = { version: e.version, private: privateSrc(e.resolved) };
+    out[n] = { version: e.version, private: privateSrc(e.resolved), public: publicSrc(e.resolved) };
   }
   return out;
 }
@@ -265,7 +274,7 @@ function yarnLock(text, names, deps) {
     const v = /^ {2}version:?\s+"?([^"\s]+)"?\s*$/.exec(line);
     if (v) { cur.version = v[1]; continue; }
     const r = /^ {2}resolved:?\s+"?([^"\s]+)"?/.exec(line);
-    if (r) cur.private = privateSrc(r[1]);
+    if (r) { cur.private = privateSrc(r[1]); cur.public = publicSrc(r[1]); }
     // Berry writes `resolution: "name@npm:1.2.3"` for a registry package; any other protocol (git, https tarball,
     // file, link, portal, exec) isn't one.
     const b = /^ {2}resolution:\s+"?([^"\s]+)"?/.exec(line);
@@ -277,7 +286,7 @@ function yarnLock(text, names, deps) {
     const range = String(deps[n]);
     const hit = byDesc.get(`${n}@${range}`) || byDesc.get(`${n}@npm:${range}`)
       || (byName.get(n)?.size === 1 ? [...byName.get(n).values()][0] : undefined);
-    if (hit) out[n] = { version: hit.version, private: !!hit.private };
+    if (hit) out[n] = { version: hit.version, private: !!hit.private, public: !!hit.public };
   }
   return out;
 }
@@ -321,7 +330,7 @@ function bunLock(text, names, _deps, rel) {
     if (e[0].startsWith(`${n}@`) && /[:/\\]/.test(e[0].slice(n.length + 1))) { out[n] = { private: true }; continue; }
     const at = e[0].lastIndexOf('@');
     if (at <= 0 || e[0].slice(0, at) !== n) continue;
-    out[n] = { version: e[0].slice(at + 1), private: typeof e[1] === 'string' ? privateSrc(e[1]) : true };
+    out[n] = { version: e[0].slice(at + 1), private: typeof e[1] === 'string' ? privateSrc(e[1]) : true, public: publicSrc(e[1]) };
   }
   return out;
 }
