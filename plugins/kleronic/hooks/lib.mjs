@@ -1221,6 +1221,8 @@ export const CATEGORIES = {
   ai_sdk: /\b(ai sdk|llm|openai|anthropic|model provider|(?:ai|llm|language|chat) models?|which model|gemini|claude|gpt-?[0-9.o]*|mistral|llama|openrouter)\b/i,
   queue: /\b(queue|background jobs?|cron)\b/i,
   hosting: /\b(hosting|deploy(?:ment)? target|host|deploy(?:ing)? (?:to|on)|vercel|netlify|fly\.io|railway|heroku|deploy (?:this|it) somewhere|cloudflare (?:workers|pages))\b/i,
+  // Driving a browser, for tests or for a job: the one testing choice where the record tells two tools apart (Puppeteer, Playwright).
+  testing: /\b(puppeteer|playwright|headless (?:browser|chrome)|browser automation|(?:end[- ]to[- ]end|e2e|browser) test(?:s|ing)?|e2e)\b/i,
   pricing: /\b(pricing|price points?|plans?)\b/i,
 };
 
@@ -1232,7 +1234,7 @@ const NEAR = 4;
 const PLAIN = /\b(swap|swapping|mov(?:e|ing) (?:\S+ )?(?:off|from|away)|get(?:ting)? off|where (?:should|can|could) (?:we|i)|(?:host|deploy) \S+ somewhere|best way|(?:take|accept)(?= (?:\S+ )?payments)|let (?:people|ppl|users|customers|them))\b/i;
 const PROBLEM = /\b(?:\w+n'?t|cannot|not|broken|errors?|crash\w*|fail\w*|bugs?|fix|why)\b/i;
 /** Two products of one kind with "or" between them ("neon or supabase for prod"). */
-const PRODUCT = '(?:supabase|firebase|mongodb|neon|convex|sqlite|postgres|clerk|auth0|stripe|revenuecat|posthog|mixpanel|openai|anthropic|gemini|claude|gpt-?[0-9.o]*|mistral|llama|vercel|netlify|railway|heroku)';
+const PRODUCT = '(?:supabase|firebase|mongodb|neon|convex|sqlite|postgres|clerk|auth0|stripe|revenuecat|posthog|mixpanel|openai|anthropic|gemini|claude|gpt-?[0-9.o]*|mistral|llama|vercel|netlify|railway|heroku|puppeteer|playwright)';
 const EITHER = new RegExp(`\\b${PRODUCT} or ${PRODUCT}(?!\\w| (?:problem|issue|env|names?|keys?|thing|bug)\\b)`, 'i');
 const wordAt = (text, i) => (text.slice(0, i).match(/\S+/g) ?? []).length;
 const at = (re, text) => [...text.matchAll(new RegExp(re.source, 'gi'))].map((m) => wordAt(text, m.index));
@@ -1293,11 +1295,14 @@ export function promptHint(input, { stateDir = tmpdir(), home, env = process.env
 /** The taxonomy category Kleronic answers for, per category matched here. Pricing has no record to read. */
 const ASKS = { ai_sdk: 'ai-sdk', vector: 'vector-db', queue: 'jobs', pricing: null };
 const BRIEF_MS = 1500;
+const BROWSER = ['testing:google', 'testing:microsoft'];
 /** The tools of one category a request names, as taxonomy pairs: "neon or supabase" is database:neon and database:supabase.
  *  Whole words from the public list only, so nothing else of the request can come out of it. */
 export function namedIn(prompt, category) {
-  const said = ` ${String(prompt).toLowerCase().replace(/[^a-z0-9]+/g, ' ')} `;
-  return [...new Set(Object.values(CHOICES))].filter((x) => x.startsWith(`${category}:`) && !x.endsWith(':generic') && said.includes(` ${x.slice(category.length + 1).replace(/-/g, ' ')} `)).slice(0, 4);
+  const said = ` ${String(prompt).toLowerCase().replace(/[^a-z0-9]+/g, ' ')} `, all = choices();
+  // by the maker's name, or by the package's own ("puppeteer" is testing:google)
+  const byPackage = said.trim().split(' ').filter((w) => Object.hasOwn(all, w)).map((w) => all[w]);
+  return [...new Set(Object.values(all))].filter((x) => x.startsWith(`${category}:`) && !x.endsWith(':generic') && (byPackage.includes(x) || said.includes(` ${x.slice(category.length + 1).replace(/-/g, ' ')} `))).slice(0, 4);
 }
 /** The automatic brief (23 Dec, Alexander: "a prompt layer between you and your agent", no set of tools to remember).
  *  When a request makes a stack choice, the record's answer arrives beside it before the agent starts. The request is read
@@ -1323,7 +1328,7 @@ export async function promptBrief(input, opts = {}) {
   if (category === 'payments' && (Object.hasOwn(deps, 'expo') || Object.hasOwn(deps, 'react-native'))) return null;
   const had = stack.some((x) => x.startsWith(`${category}:`));
   // Tools the request names, as the fixed list spells them, go first so their own figures come back.
-  stack = [...new Set([...namedIn(input.prompt, category), ...stack])].slice(0, 20);
+  stack = [...new Set([...namedIn(input.prompt, category), ...(category === 'testing' ? BROWSER : []), ...stack])].slice(0, 20);
   const url = opts.url || MCP_URL;
   const a = await getJson(opts.fetch || fetch, url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, url) },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_advise', arguments: { category, stack } } }) }, opts.ms ?? BRIEF_MS)
@@ -1331,10 +1336,11 @@ export async function promptBrief(input, opts = {}) {
   if (!a) return promptHint(input, { stateDir: hintDir, home: opts.stateDir, env });
   // A figure comes as state 'check' with its finished sentence (render.ts forModel, since 0.2.17), or 'published' with raw
   // numbers from an older server. Reading only 'published' told the agent "not enough data yet" beside a full record (24 Dec).
-  const lines = a.lines.filter((l) => (l.fig && (l.state === 'published' || (l.state === 'check' && typeof l.text === 'string'))) || isGap(l));
+  // For testing only the two that drive a browser are an answer: a unit-test runner's share says nothing about that choice.
+  const lines = a.lines.filter((l) => category !== 'testing' || isGap(l) || /^(?:Puppeteer|Playwright)\b/.test(String(l.label))).filter((l) => (l.fig && (l.state === 'published' || (l.state === 'check' && typeof l.text === 'string'))) || isGap(l));
   // `open: false`: the answer is already here, so a later kleronic_advise is the agent's own question, not a hint followed.
   try { mkdirSync(hintDir, { recursive: true }); writeFileSync(file, JSON.stringify({ seen: [...seen, cat], open: false })); } catch { /* fail open */ }
-  const label = category === 'ai-sdk' ? 'AI model or SDK' : category.replace(/-/g, ' ');
+  const label = category === 'ai-sdk' ? 'AI model or SDK' : category === 'testing' ? 'browser automation' : category.replace(/-/g, ' ');
   // Nothing on record: said once to the agent alone, so it neither goes looking nor quotes Kleronic for it.
   if (!lines.length) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `kleronic_advise was already asked about ${label} for this request: not enough data yet. Don't call it again for this. Say so in a few words ("Kleronic has not enough data yet on this one"), then choose on docs and fit.` } };
   bumpState(opts.stateDir, (x) => tally(x, 'brief_shown', 1, env));
