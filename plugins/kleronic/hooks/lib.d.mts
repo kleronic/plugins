@@ -68,6 +68,7 @@ export function readAppLabels(dir?: string): Record<string, string>;
 export function writeAppLabel(dir: string | undefined, id: string, label: string): boolean;
 export function withAppLabels(text: string, labels: Record<string, string>): string;
 export function hostingPairs(dir: string): string[];
+export function frameworkOf(depNames: string[], dir?: string): 'expo' | 'nextjs' | 'vite_react' | 'python_web' | undefined;
 export function stackPairs(depNames: string[], dir?: string): string[];
 export function fieldLine(input: HookInput, opts?: Opts): Promise<HookOut>;
 export function recordAsk(input: HookInput, opts?: { stateDir?: string; now?: number; hintDir?: string }): HookOut;

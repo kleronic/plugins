@@ -20,7 +20,7 @@ import { npmProjects, projectTool, registryAnswers, registryLines, settingsOf, s
 import { parsePy, pinned } from './pep440.mjs';
 import { pyFromCommand, pyFromEdit, pyPlan, replacePy } from './pyguard.mjs';
 import { checkPy, fixWhyPy, pyKey } from './pypi.mjs';
-import { isPyFile } from './python.mjs';
+import { isPyFile, parseReq, tomlReqs } from './python.mjs';
 import { alternatives, CONFIG_MAX, inProject, program, readJson, readPlain, real, refused, there, wild } from './safe.mjs';
 import { GIT_ROOT, installs, PUBLIC_NPM, replaceSpec, specOf } from './shell.mjs';
 export { parseInstall } from './shell.mjs';
@@ -1306,7 +1306,7 @@ export function namedIn(prompt, category) {
 }
 /** The automatic brief (23 Dec, Alexander: "a prompt layer between you and your agent", no set of tools to remember).
  *  When a request makes a stack choice, the record's answer arrives beside it before the agent starts. The request is read
- *  on this machine and stays here: only the category and the stack's taxonomy pairs go, the same two values the agent
+ *  on this machine and stays here: only the category, the stack's taxonomy pairs and the framework (one of four values) go, the same the agent
  *  would send with kleronic_advise. It adds and never rewrites: in our test (evals/prompt-layer) a rewritten request met
  *  72% of the project's own rules against 91% untouched. Nothing published: the agent is told so, once. No answer in time: the hint. */
 export async function promptBrief(input, opts = {}) {
@@ -1321,8 +1321,10 @@ export async function promptBrief(input, opts = {}) {
   const seen = (() => { try { const s = JSON.parse(readFileSync(file, 'utf8')); return Array.isArray(s?.seen) ? s.seen : []; } catch { return []; } })();
   if (input?.session_id && seen.includes(cat)) return null; // no session id: nothing to remember it by, so it is never silenced
   const dir = input?.cwd || process.cwd();
-  let stack = [], deps = {};
+  let stack = [], deps = {}, framework;
   try { deps = manifestDeps(dir); stack = stackPairs(Object.keys(deps), dir).slice(0, 20); } catch { stack = []; }
+  // Not for browser automation: only the two tools that drive a browser are an answer there, and a framework's picks are mostly test runners.
+  try { if (category !== 'testing') framework = frameworkOf(Object.keys(deps), dir); } catch { framework = undefined; }
   // The payments record is web checkout almost entirely (Stripe 72%). Beside "add a paywall" in a phone app it points the agent at
   // the wrong tool, so there it says nothing until the record is split by kind of app.
   if (category === 'payments' && (Object.hasOwn(deps, 'expo') || Object.hasOwn(deps, 'react-native'))) return null;
@@ -1331,13 +1333,13 @@ export async function promptBrief(input, opts = {}) {
   stack = [...new Set([...namedIn(input.prompt, category), ...(category === 'testing' ? BROWSER : []), ...stack])].slice(0, 20);
   const url = opts.url || MCP_URL;
   const a = await getJson(opts.fetch || fetch, url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, url) },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_advise', arguments: { category, stack } } }) }, opts.ms ?? BRIEF_MS)
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_advise', arguments: { category, stack, ...(framework ? { framework } : {}) } } }) }, opts.ms ?? BRIEF_MS)
     .then((r) => (Array.isArray(r.body?.result?.structuredContent?.lines) ? r.body.result.structuredContent : null), () => null);
   if (!a) return promptHint(input, { stateDir: hintDir, home: opts.stateDir, env });
   // A figure comes as state 'check' with its finished sentence (render.ts forModel, since 0.2.17), or 'published' with raw
   // numbers from an older server. Reading only 'published' told the agent "not enough data yet" beside a full record (24 Dec).
   // For testing only the two that drive a browser are an answer: a unit-test runner's share says nothing about that choice.
-  const lines = a.lines.filter((l) => category !== 'testing' || isGap(l) || /^(?:Puppeteer|Playwright)\b/.test(String(l.label))).filter((l) => (l.fig && (l.state === 'published' || (l.state === 'check' && typeof l.text === 'string'))) || isGap(l));
+  const lines = a.lines.filter((l) => category !== 'testing' || isGap(l) || /^(?:Puppeteer|Playwright)\b/.test(String(l.label))).filter((l) => (l.fig && (l.state === 'published' || (l.state === 'check' && typeof l.text === 'string'))) || isGap(l) || isPicked(l));
   // `open: false`: the answer is already here, so a later kleronic_advise is the agent's own question, not a hint followed.
   try { mkdirSync(hintDir, { recursive: true }); writeFileSync(file, JSON.stringify({ seen: [...seen, cat], open: false })); } catch { /* fail open */ }
   const label = category === 'ai-sdk' ? 'AI model or SDK' : category === 'testing' ? 'browser automation' : category.replace(/-/g, ' ');
@@ -1431,14 +1433,29 @@ export function stackPairs(depNames, dir) {
   return [...new Set([...depNames.filter((n) => Object.hasOwn(c, n)).map((n) => c[n]), ...(dir ? hostingPairs(dir) : [])])];
 }
 
+/** The project's framework, as one of four fixed values, or undefined: anything else is said nowhere. Worked out here from public
+ *  package names in package.json, then requirements.txt and pyproject.toml, in the order the record's own families are
+ *  (packages/panel/src/history.ts stackFamily; brief.test.ts holds the two together). The names stay on this machine. */
+const PY_WEB = new Set(['django', 'flask', 'fastapi', 'starlette', 'litestar', 'quart', 'sanic']);
+export function frameworkOf(depNames, dir) {
+  const has = (n) => depNames.includes(n);
+  if (has('expo')) return 'expo';
+  if (has('next')) return 'nextjs';
+  if (has('vite') && ['react', 'react-dom', '@vitejs/plugin-react', '@vitejs/plugin-react-swc'].some(has)) return 'vite_react';
+  if (!dir) return undefined;
+  const read = (f) => readPlain(join(dir, f), CONFIG_MAX) ?? '';
+  const reqs = [...read('requirements.txt').split(/\r?\n/).map((l) => l.replace(/(?:^|\s)#.*$/, '').replace(/\s+--?[a-z][\s\S]*$/i, '')), ...(tomlReqs(read('pyproject.toml')) ?? [])];
+  return reqs.some((r) => PY_WEB.has(parseReq(r)?.name)) ? 'python_web' : undefined;
+}
+
 /** One line the agent reads (and passes to Kleronic's tools): stack vendor slugs, ask state, ledger counts. */
 export function agentContext(depNames, st, dir, labels = {}) {
-  const stack = stackPairs(depNames, dir).sort();
+  const stack = stackPairs(depNames, dir).sort(), framework = frameworkOf(depNames, dir);
   // Muting earned asks drops ask_state from the line: the server asks only when the caller sends it (review H3).
   const ask = st.muted?.includes('earned_ask') ? '' : ` ask_state=${JSON.stringify({ declined: st.declined, asked: st.asked })}`;
   // The founder's own names for their Kleronic apps, by short key: local only, for naming an app in an answer, never sent.
   const names = Object.entries(labels).map(([id, l]) => [id.slice(0, 8), l]);
-  return `Kleronic context (pass to kleronic_* tools): stack=${JSON.stringify(stack)}${ask} ledger=${JSON.stringify({ blocks: st.blocks })}${names.length ? ` app_names=${JSON.stringify(Object.fromEntries(names))} (local; never pass them to a tool)` : ''}`;
+  return `Kleronic context (pass to kleronic_* tools): stack=${JSON.stringify(stack)}${framework ? ` framework=${JSON.stringify(framework)}` : ''}${ask} ledger=${JSON.stringify({ blocks: st.blocks })}${names.length ? ` app_names=${JSON.stringify(Object.fromEntries(names))} (local; never pass them to a tool)` : ''}`;
 }
 
 /** The founder's names for their Kleronic apps (apps.json, {app id: name}), kept only on this machine: the store holds
@@ -1722,6 +1739,8 @@ export async function fieldLine(input, opts = {}) {
   return { systemMessage: `Kleronic: ${msg}`, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: text } };
 }
 /** The server's line for a clear gap between two tools that do the same job (apps/mcp founder.ts contrast), already a sentence. */
+/** What repos on the project's framework added: one finished sentence (founder.ts adviseFamily). */
+const isPicked = (l) => l?.measure === 'picked' && l.state === 'check' && typeof l.text === 'string';
 const isGap = (l) => l?.measure === 'contrast' && l.state === 'check' && typeof l.text === 'string';
 const r2text = (a) => [
   ...a.lines.slice(0, 6).map((l) => ((l.fig || isGap(l)) && typeof l.text === 'string' ? l.text : l.state === 'published' && l.fig ? `${l.label}: ${Math.round(l.fig.value * 100)}% (${Math.round(l.fig.ci[0] * 100)}–${Math.round(l.fig.ci[1] * 100)}%, n ${l.fig.n}, to ${l.fig.period[1]})` : `${l.label}: held, not enough data yet`)),

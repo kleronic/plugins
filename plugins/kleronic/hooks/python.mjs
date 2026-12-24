@@ -1,7 +1,7 @@
-// Python: what a pip or uv command, a requirements file or a pyproject.toml installs, and which index it asks. Everything here reads
+// Python: what a pip, uv or pipx command, a requirements file or a pyproject.toml installs, and which index it asks. Everything here reads
 // files on this machine and runs nothing. What it can't read for sure is never taken for a package name and never passed over: it
-// comes back in `unread`, and the person is asked. First pass (24 Dec): pip install, uv add and uv pip install. Poetry, pipx, uv sync,
-// uv tool, uvx and a project's own folder (`pip install .`) aren't read.
+// comes back in `unread`, and the person is asked. Read: pip install, uv add, uv pip install, uvx, uv tool run and install, and
+// pipx install, run and inject. Poetry, uv sync, uv tool upgrade, pipx upgrade and a project's own folder (`pip install .`) aren't.
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -15,7 +15,7 @@ const words = (s) => new Set(s.trim().split(/\s+/));
 export const pyName = (n) => String(n).toLowerCase().replace(/[-_.]+/g, '-');
 export const isPip = (name) => /^pip(?:[23](?:\.\d+)?)?$/.test(name);
 export const isPython = (name) => /^(?:python(?:[23](?:\.\d+)?)?w?|py|pypy3?)$/.test(name);
-export const isPyTool = (name) => isPip(name) || isPython(name) || name === 'uv';
+export const isPyTool = (name) => isPip(name) || isPython(name) || name === 'uv' || name === 'uvx' || name === 'pipx';
 /** A file of Python requirements, by its name. */
 export const isPyFile = (path) => /(?:^|[\\/])(?:pyproject\.toml|[\w.-]*requirements[\w.-]*\.(?:txt|in)|requirements[\\/][\w.-]+\.(?:txt|in))$/i.test(path) && !/[\\/](?:site-packages|node_modules)[\\/]/.test(path);
 const isToml = (path) => /(?:^|[\\/])pyproject\.toml$/i.test(path);
@@ -116,10 +116,10 @@ function venvPython(dirs) {
 
 /** Which index an install in `dirs` asks: { says: 'public' | 'private' | 'unknown', why, python, elsewhere (names that come from another
  *  place) }. Any file that names another index makes it private, whichever tool reads that file; one that can't be read makes it
- *  unknown only for the tool that reads it (`tool`: 'pip', 'uv', or undefined for an edit, which either may install). */
+ *  unknown only for the tool that reads it (`tool`: 'pip', 'uv', 'pipx', which uses either, or undefined for an edit, which either may install). */
 export function whichIndex(dirs, { tool, exe, vars = {}, env = process.env, home = homedir(), top = '' } = {}) {
   const says = [], why = [], elsewhere = new Set();
-  const add = (s, name, forTool) => { if (s === 'private' || (s === 'unknown' && (!tool || !forTool || tool === forTool))) { says.push(s); if (s === 'unknown') why.push(name); } };
+  const add = (s, name, forTool) => { if (s === 'private' || (s === 'unknown' && (!tool || tool === 'pipx' || !forTool || tool === forTool))) { says.push(s); if (s === 'unknown') why.push(name); } };
   const win = process.platform === 'win32', mac = process.platform === 'darwin', all = { ...env, ...vars };
   add(varsSay(env, vars), 'a PIP_ or UV_ variable');
   const etc = (p) => (top ? join(top, p) : p), xdg = env.XDG_CONFIG_HOME || join(home, '.config'), sys = (env.XDG_CONFIG_DIRS || '/etc/xdg').split(':').filter(Boolean).map(etc);
@@ -129,7 +129,7 @@ export function whichIndex(dirs, { tool, exe, vars = {}, env = process.env, home
   const pip = [...sys.map((d) => join(d, 'pip', 'pip.conf')), etc('/etc/pip.conf'), join(xdg, 'pip', 'pip.conf'), join(home, '.pip', 'pip.conf'),
     ...(mac ? [etc('/Library/Application Support/pip/pip.conf'), join(home, 'Library', 'Application Support', 'pip', 'pip.conf')] : []),
     ...(win ? [join(env.PROGRAMDATA || 'C:\\ProgramData', 'pip', 'pip.ini'), join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'pip', 'pip.ini'), join(home, 'pip', 'pip.ini')] : []),
-    ...[...spots.all, ...pyenvs(env, home)].flatMap((d) => [join(d, 'pip.conf'), ...(win ? [join(d, 'pip.ini')] : [])])];
+    ...[...spots.all, ...pyenvs(env, home), ...(tool === 'pipx' ? pipxes(all, home) : [])].flatMap((d) => [join(d, 'pip.conf'), ...(win ? [join(d, 'pip.ini')] : [])])];
   if (all.PIP_CONFIG_FILE && !/^(?:\/dev\/null|nul)$/i.test(all.PIP_CONFIG_FILE)) pip.push(resolve(dirs[0], all.PIP_CONFIG_FILE));
   for (const p of new Set(pip)) { const t = own(p); if (t !== undefined) add(t === null ? 'unknown' : pipConfSays(t), p, 'pip'); }
   const uv = [...sys.map((d) => join(d, 'uv', 'uv.toml')), etc('/etc/uv/uv.toml'), join(xdg, 'uv', 'uv.toml'), ...(win ? [join(env.PROGRAMDATA || 'C:\\ProgramData', 'uv', 'uv.toml'), join(env.APPDATA || join(home, 'AppData', 'Roaming'), 'uv', 'uv.toml')] : [])];
@@ -153,6 +153,9 @@ export function whichIndex(dirs, { tool, exe, vars = {}, env = process.env, home
 }
 /** The requirements files in a folder. */
 const beside = (dir) => { try { return readdirSync(dir).filter((n) => isPyFile(n) && !isToml(n)).slice(0, FILES_MAX).map((n) => join(dir, n)); } catch { return []; } };
+/** The environments pipx keeps: its own pip, and one for each program. */
+const pipxes = (env, home) => [env.PIPX_HOME, env.PIPX_GLOBAL_HOME, join(home, '.local', 'share', 'pipx'), join(home, '.local', 'pipx'), join(home, 'Library', 'Application Support', 'pipx'), join(home, 'pipx'), join(home, 'AppData', 'Local', 'pipx')].filter(Boolean)
+  .flatMap((d) => { let own = []; try { own = readdirSync(join(d, 'venvs')).slice(0, 100).map((n) => join(d, 'venvs', n)); } catch { /* none */ } return [join(d, 'shared'), ...own]; }).concat(env.PIPX_SHARED_LIBS || []);
 const pyenvs = (env, home) => { const d = join(env.PYENV_ROOT || join(home, '.pyenv'), 'versions'); try { return readdirSync(d).slice(0, 50).map((n) => join(d, n)); } catch { return []; } };
 /** The indexes a pyproject.toml names, for uv, Poetry or PDM. */
 const projectSays = (j) => worst([uvSays(j.tool?.uv), ...[j.tool?.poetry?.source, j.tool?.pdm?.source].flatMap((s) => (Array.isArray(s) ? s : [])).map((s) => (s?.name === 'PyPI' && !s.url ? 'public' : indexSays(s?.url)))]);
@@ -210,28 +213,61 @@ const VALUE = {
   uv: words(`-r --requirement --requirements -c --constraint --constraints --group --optional --extra --index --default-index -i --index-url --extra-index-url -f --find-links --rev --tag --branch --bounds --script --package -m --marker -p --python
     --python-platform --python-version --resolution --prerelease --fork-strategy --exclude-newer --exclude-newer-package --index-strategy --keyring-provider --link-mode -C --config-setting --config-settings --config-settings-package --no-build-package
     --no-binary-package --no-build-isolation-package --no-sources-package --reinstall-package -P --upgrade-package --refresh-package --config-file --project --directory --cache-dir --color --allow-insecure-host --trusted-host -b --build-constraint --build-constraints --override --overrides
-    --exclude --excludes -t --target --prefix --torch-backend --no-extra --no-group --only-group --upgrade-group`),
+    --exclude --excludes -t --target --prefix --torch-backend --no-extra --no-group --only-group --upgrade-group --from -w --with --with-editable --with-requirements --with-executables-from --env-file --prerelease-package --tls-ca-store --no-install-package`),
 };
 const BARE = {
   pip: words(`--user --upgrade --pre --no-deps --force-reinstall --ignore-installed --no-build-isolation --use-pep517 --no-use-pep517 --break-system-packages --compile --no-compile --no-clean --require-hashes --prefer-binary --no-warn-script-location
     --no-warn-conflicts --dry-run --quiet --verbose --isolated --require-virtualenv --require-venv --no-input --no-cache-dir --disable-pip-version-check --no-color --no-python-version-warning --debug --check-build-dependencies --ignore-requires-python --no-index --process-dependency-links --all-releases`),
   uv: words(`--dev --raw --raw-sources --workspace --no-workspace --frozen --locked --active --no-active --no-sync --no-install-project --no-install-workspace --no-install-local --quiet --verbose --offline --native-tls --system-certs --no-config --no-progress --no-cache
     --no-cache-dir --managed-python --no-managed-python --no-python-downloads --no-index --no-build --no-sources --no-build-isolation --compile-bytecode --no-compile-bytecode --compile --no-compile --upgrade --reinstall --force-reinstall --refresh --lfs --system --no-system
-    --break-system-packages --no-break-system-packages --no-deps --strict --no-strict --exact --require-hashes --no-require-hashes --verify-hashes --no-verify-hashes --dry-run --all-extras --user --pre --no-default-groups --isolated --only-binary-all --disable-pip-version-check --no-editable --all-groups`),
+    --break-system-packages --no-break-system-packages --no-deps --strict --no-strict --exact --require-hashes --no-require-hashes --verify-hashes --no-verify-hashes --dry-run --all-extras --user --pre --no-default-groups --isolated --only-binary-all --disable-pip-version-check --no-editable --all-groups --no-env-file --force --require-build-hashes --no-require-build-hashes -q -v -n -U`),
 };
-const cut = (t) => (t.length > 60 ? `${t.slice(0, 57)}...` : t);
+// pipx's differ by command, and it takes any start of an option that only one has (argparse).
+const PIPX = { value: '-i --index-url --pip-args --cooldown --backend', bare: '-q --quiet -v --verbose --skip-maintenance --global -e --editable --system-site-packages -h --help' };
+VALUE.pipx = { install: words(`${PIPX.value} --include-resources-from --upgrade-strategy --suffix --python --fetch-python --preinstall --app --lock --output`), run: words(`${PIPX.value} --python-args --with --spec --python --fetch-python`), inject: words(`${PIPX.value} -r --requirement --include-resources-from --output`) };
+BARE.pipx = { install: words(`${PIPX.bare} --include-deps -f --force -U --upgrade --fetch-missing-python`), run: words(`${PIPX.bare} --no-cache --refresh --no-path-check --path --pypackages --fetch-missing-python`), inject: words(`${PIPX.bare} --include-apps --include-deps -f --force --with-suffix`) };
+/** An option's value that is a command line of its own (`--pip-args "-i https://..."`), as words. */
+const split = (t) => (t.match(/(?:"[^"]*"|'[^']*'|\\["'\s]|[^\s"'])+/g) ?? []).map((x) => ({ t: x.replace(/"([^"]*)"|'([^']*)'|\\(["'\s])/g, (_, a, b, c) => a ?? b ?? c), ok: true }));
+/** `a,b[x,y],c>=1,<2`: three requirements (uv's --with). */
+const listed = (t) => (t.length > 2000 ? [t] : t.split(/,(?![^[]*\])(?=\s*[A-Za-z0-9.~\/\\])/).map((x) => x.trim()).filter(Boolean));
+/** The name a tool is run by, without its version or extras. */
+const bareName = (t) => t.replace(/[@[<>=!~;\s][\s\S]*$/, '');
+const cut = (t) => (!t.trim() ? 'an empty name' : t.length > 60 ? `${t.slice(0, 57)}...` : t);
 
 /** What `pip <args>`, `uv add <args>` or `uv pip install <args>` installs: { tool, words, files, limits, urls, remote, unread, pre },
- *  { changes: true } when it changes pip's settings, or null when it installs nothing. `args` are the lexer's words. */
+ *  { changes: true } when it changes pip's settings, or null when it installs nothing. `args` are the lexer's words.
+ *  verb: 'add', 'pip', 'tool' (uv tool install), 'install' or 'inject' (pipx), or 'run' (uvx, uv tool run, pipx run). A tool gets an environment of its own (`own`). In 'run'
+ *  the first word that isn't an option is the program, and every word after it is the program's: `then` is the two together. */
 export function pyCall(tool, args, verb) {
   const out = { tool, specs: [], files: [], limits: [], urls: [], remote: [], unread: [], pre: false, ...(verb === 'add' ? { add: true } : {}) };
-  const value = (o) => (o === '-e' || o === '--editable' ? verb !== 'add' : /^--(?:no|only)-binary$/.test(o) ? verb !== 'add' : VALUE[tool].has(o));
-  const known = [...VALUE[tool], ...BARE[tool]];
+  const own = !!verb && verb !== 'add' && verb !== 'pip', runs = verb === 'run', pipx = tool === 'pipx';
+  const VALUES = pipx ? VALUE.pipx[verb] : VALUE[tool], BARES = pipx ? BARE.pipx[verb] : BARE[tool];
+  if (own) out.own = true;
+  const value = (o) => (/^(?:-e|--editable|--(?:no|only)-binary)$/.test(o) ? !verb || verb === 'pip' : VALUES.has(o));
+  let from = null, prog = null, local = false, env = verb === 'inject';
+  /** One package a tool needs. `at`: where `name@1.2` and `name@latest` are versions; anywhere else uv reads what follows the @ as a file. */
+  const need = (text, at) => {
+    const t = at ? text.replace(/@latest$/, '') : text, r = !at && t.length <= 500 && /^[\w.-]+\s*(?:\[[^\]]*\])?\s*@\s*(?:\d|latest$)/.test(t) ? null : parseReq(t);
+    if (!r) out.unread.push(cut(text)); else if (r.remote) out.remote.push(text); else if (r.name) out.specs.push({ ...r, raw: text, ...(t === text ? {} : { text: t }) });
+  };
+  const known = [...VALUES, ...BARES];
   let sub = tool === 'pip' ? null : 'install';
   const take = (o, v) => {
     if (!v) return;
     const seen = v.ok ? v.t : null;
-    if (/^(?:-r|--requirements?)$/.test(o)) out.files.push(v);
+    if (pipx && /^--(?:with|preinstall)$/.test(o)) { if (!v.ok) out.unread.push(cut(v.t)); else need(v.t, false); }
+    else if (o === '--lock') out.unread.push(`${o} ${cut(v.t)}`);
+    // pip's own options, handed on to it.
+    else if (o === '--pip-args') {
+      const r = v.ok ? pyCall('pip', [{ t: 'install', ok: true }, ...split(v.t)]) : null;
+      if (!v.ok) out.urls.push('unknown');
+      else if (r?.specs) { for (const k of ['specs', 'files', 'limits', 'urls', 'remote', 'unread']) out[k].push(...r[k]); if (r.pre) out.pre = true; }
+    }
+    else if (own && /^(?:-w|--with|--with-editable|--with-executables-from)$/.test(o)) { if (!v.ok) out.unread.push(cut(v.t)); else for (const x of listed(v.t)) need(x, false); }
+    else if (runs && /^--(?:from|spec)$/.test(o)) from = v;
+    // A script's own list, or what is piped in, isn't read.
+    else if (o === '--with-requirements' || (own && /^(?:-r|--requirement)$/.test(o))) { for (const f of v.ok ? v.t.split(',') : [v.t]) if (!v.ok || /^(?:-|\/dev\/\S*|.*\.pyw?)$/i.test(f)) out.unread.push(cut(f)); else out.files.push({ ...v, t: f }); }
+    else if (/^(?:-r|--requirements?)$/.test(o)) out.files.push(v);
     else if (/^(?:-c|--constraints?)$/.test(o)) out.limits.push(v);
     else if (/^(?:-i|--(?:index-url|extra-index-url|pypi-url|index|default-index))$/.test(o)) out.urls.push(indexSays(v.t));
     else if (/^(?:-f|--find-links)$/.test(o)) out.urls.push('private');
@@ -251,12 +287,13 @@ export function pyCall(tool, args, verb) {
       const eq = t.indexOf('=');
       let o = eq > 0 ? t.slice(0, eq) : t;
       // pip takes any start of an option that only one has.
-      if (tool === 'pip' && !known.includes(o)) { const like = known.filter((k) => k.startsWith(o)); if (like.length === 1) o = like[0]; }
+      if ((tool === 'pip' || pipx) && !known.includes(o)) { const like = known.filter((k) => k.startsWith(o)); if (like.length === 1) o = like[0]; }
       if (o === '--no-index') out.urls.push('private');
       if (o === '--pre') out.pre = true;
+      if (pipx && /^--(?:path|pypackages)$/.test(o)) local = true;
       if (eq > 0) take(o, { t: t.slice(eq + 1), ok: w.ok });
       else if (value(o)) take(o, args[++i]);
-      else if (!BARE[tool].has(o) && !/^--(?:editable|no-binary|only-binary|help|version)$/.test(o) && args[i + 1] && !args[i + 1].t.startsWith('-') && sub) { out.unread.push(`${cut(o)} ${cut(args[i + 1].t)}`); i++; }
+      else if (!BARES.has(o) && !/^--(?:editable|no-binary|only-binary|help|version)$/.test(o) && args[i + 1] && !args[i + 1].t.startsWith('-') && sub) { out.unread.push(`${cut(o)} ${cut(args[i + 1].t)}`); i++; if (runs) return out; } // what follows may be the program's
       if (/^--(?:help|version)$/.test(o)) return null;
       continue;
     }
@@ -264,6 +301,7 @@ export function pyCall(tool, args, verb) {
       for (let k = 1; k < t.length; k++) {
         const o = `-${t[k]}`;
         if (/^-[hV]$/.test(o)) return null;
+        if (runs && !value(o) && !BARES.has(o)) { out.unread.push(cut(t)); return out; }
         if (value(o)) { take(o, k + 1 < t.length ? { t: t.slice(k + 1).replace(/^=/, ''), ok: w.ok } : args[++i]); break; }
       }
       continue;
@@ -274,11 +312,25 @@ export function pyCall(tool, args, verb) {
       if (t !== 'install' || !w.ok) return null;
       continue;
     }
+    if (runs) { prog = w; out.then = [{ ...w, t: w.ok ? bareName(t) : t }, ...args.slice(i + 1)]; break; }
+    if (env) { env = false; continue; } // `pipx inject ENV pkg`: a name on this machine
     if (!w.ok) { out.unread.push(cut(t)); continue; }
+    if (own) { need(t, !pipx); continue; }
     const r = parseReq(t);
     if (!r) out.unread.push(cut(t));
     else if (r.remote) out.remote.push(t);
     else if (r.name) out.specs.push({ ...r, raw: t });
+  }
+  if (runs) {
+    if (!prog) return out.unread.length ? out : null; // `uvx` alone lists what is there
+    const src = from ?? prog;
+    if (!src.ok) out.unread.push(cut(src.t));
+    else if (local && !from) { /* a program that is here already */ }
+    // Python itself, which is no package; a script, which uvx refuses.
+    else if (/^(?:python|pypy)[\d.]*$/i.test(bareName(src.t))) { /* only what --with names */ }
+    else if (!from && !pipx && /^[^\\/:]+\.pyw?$/i.test(src.t)) out.unread.push(cut(src.t));
+    // pipx runs a file of that name here before it looks for a package (pyguard.mjs looks).
+    else { need(src.t, true); if (pipx && !from && /^[\w.-]+$/.test(src.t)) out.script = src; }
   }
   return sub === null ? null : out;
 }
@@ -290,7 +342,7 @@ export function specsOf(reqs, limits = []) {
   const specs = [], unread = [];
   for (const x of reqs) {
     const r = parseReq(x.t);
-    if (!r) unread.push(cut(x.t)); else if (r.name) specs.push({ ...r, raw: x.t, file: x.file });
+    if (!r) unread.push(cut(x.t)); else if (r.name) specs.push({ ...r, raw: x.raw ?? x.t, file: x.file });
   }
   // A constraint names no package to install: it narrows the ones that are.
   return { specs: specs.map((s) => (caps.has(s.name) && !pinned(s.spec) ? { ...s, spec: [...s.spec, ...caps.get(s.name)] } : s)), unread };

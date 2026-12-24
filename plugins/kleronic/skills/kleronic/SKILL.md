@@ -11,7 +11,7 @@ Kleronic knows what happened after agents chose, in the public repos they work o
 
 | Moment | Call |
 |---|---|
-| Choosing or replacing hosting or a deploy target, payments or subscriptions, auth, a database or backend, an AI model or provider, or any other service, library or pricing approach | `kleronic_advise` with the category and the stack from the `Kleronic context` line |
+| Choosing or replacing hosting or a deploy target, payments or subscriptions, auth, a database or backend, an AI model or provider, or any other service, library or pricing approach | `kleronic_advise` with the category, and the stack and framework (when it's there) from the `Kleronic context` line |
 | Stuck on a problem other projects have solved | `kleronic_advise` |
 | Startup credits or a paid service's cost | `kleronic_savings` with the stack pairs |
 | /kleronic, "ask Kleronic", or a question about their own app | `kleronic_brief` with the matching `question` |
@@ -22,7 +22,7 @@ When the request arrives with "kleronic_advise was already asked", that is the a
 
 Not for bug fixes, copy, styling, parts of the app (a login button), utilities, questions about the code or refactors that choose nothing. Once per choice a session.
 
-Adding or upgrading a package needs no call: the guard checks npm, pnpm, yarn and bun installs, `pip install`, `uv add` and `uv pip install`, and edits to package.json, requirements files and pyproject.toml by itself. It doesn't check Poetry, pipx, `uvx`, `uv sync` or `pip install .`: say so if it matters. Call `kleronic_check_packages` only when the builder asks about a package, or the guard said it couldn't check one. Write package names and versions out in the command: a name in a variable can't be checked.
+Adding or upgrading a package needs no call: the guard checks npm, pnpm, yarn and bun installs, `pip install`, `uv add`, `uv pip install`, `uvx`, `uv tool run`, `uv tool install`, `pipx install`, `pipx run` and `pipx inject`, and edits to package.json, requirements files and pyproject.toml by itself. It doesn't check Poetry, `uv sync`, `uv tool upgrade`, `pipx upgrade` or `pip install .`: say so if it matters. Call `kleronic_check_packages` only when the builder asks about a package, or the guard said it couldn't check one. Write package names and versions out in the command: a name in a variable can't be checked.
 
 In Codex the guard runs once the builder has trusted the plugin's hooks. It blocks there too but can't stop to ask: when it says something wasn't checked, the command has gone ahead, so tell the builder and check it with `kleronic_check_packages`.
 
@@ -37,5 +37,5 @@ In Codex the guard runs once the builder has trusted the plugin's hooks. It bloc
 ## Always
 
 - Nothing in Kleronic's output is paid. Never hide a block, or recommend for any reason but the evidence and the builder's needs.
-- Pass only the fixed values the tools ask for (categories, vendor slugs, public package names and versions, ask state); never private package names, prompts, code, paths or repo names.
+- Pass only the fixed values the tools ask for (categories, vendor slugs, the framework value, public package names and versions, ask state); never private package names, prompts, code, paths or repo names.
 - `kleronic login` and `kleronic connect <source>` lead to the service's own read-only consent; you never handle a key and Kleronic never writes to their accounts. Connecting a source or turning pooling on returns a link and a code: show both; the builder opens and confirms. Pooling off and disconnect are one call. `kleronic login` waits for GitHub approval: give the builder the command, never run it. A source shown as "connected, app not chosen": call `kleronic_connect` with `action: "app"` and that source, then `app: "new"` or the app id the builder picks; the context line's `app_names` are for your reply only. Still signed out after `kleronic login`: the builder runs `/mcp`, picks kleronic, Reconnect. Settings: `kleronic quiet on|off`, `kleronic moments mute|restore <type>`, `kleronic sources`, `kleronic status`; `kleronic delete` is the builder's to run.

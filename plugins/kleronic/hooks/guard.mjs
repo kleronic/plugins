@@ -22,7 +22,7 @@ if (process.argv[2] === 'check') {
   try { input = JSON.parse(raw); } catch { /* nothing to check */ }
   const t = input?.tool_input ?? {};
   const says = typeof t.command === 'string' ? t.command : String(t.input ?? t.patch ?? '');
-  if (/^(?:Bash|PowerShell|Monitor)$/.test(input?.tool_name) ? /npm|npx|pnpx|yarn|bun|expo|package\.json|\bpip[\d.]*\b|\buv\b|(?:powershell|pwsh)\b[^\n]*\s-e/i.test(says)
+  if (/^(?:Bash|PowerShell|Monitor)$/.test(input?.tool_name) ? /npm|npx|pnpx|yarn|bun|expo|package\.json|\bpipx?[\d.]*\b|\buvx?\b|(?:powershell|pwsh)\b[^\n]*\s-e/i.test(says)
     : input?.tool_name === 'apply_patch' ? /package\.json|pyproject\.toml|requirements/i.test(says) : /(?:^|[\\/])(?:package\.json|pyproject\.toml|[^\\/]*requirements[^\\/]*\.(?:txt|in)|requirements[\\/][^\\/]+\.(?:txt|in))$/i.test(String(t.file_path ?? ''))) {
     let said = false, out = '';
     const say = (text) => { if (said) return; said = true; clearTimeout(timer); if (text !== 'null') process.stdout.write(text); };

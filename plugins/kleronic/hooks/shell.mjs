@@ -47,7 +47,7 @@ const isTool = (t) => !!managerOf(progName(t)) || isPyTool(progName(t));
 const PY_CONFIG = /(?:^|[\\/])(?:pip\.(?:conf|ini)|uv\.toml|pyproject\.toml|\.envrc)$/i;
 const ACTIVATE = /^(.*)[\\/](?:bin|Scripts)[\\/]activate(?:\.\w+)?$/i;
 /** Text that plainly installs something, for a script whose own words couldn't be told apart. */
-const PLAIN = /(?:^|[\s;&|("'`{])(?:c?npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:-\S+\s+)*(?:i|in|ins|install|add|a|it|update|up|dlx|exec|x|create)\s+\S|(?:^|[\s;&|("'`{])(?:npx|pnpx|bunx)(?:\.cmd|\.exe)?\s+\S|(?:^|[\s;&|("'`{/\\])(?:pip[\d.]*|uv)(?:\.exe)?\s+(?:-\S+\s+)*(?:install|add|pip\s+install)\s+\S/i;
+const PLAIN = /(?:^|[\s;&|("'`{])(?:c?npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:-\S+\s+)*(?:i|in|ins|install|add|a|it|update|up|dlx|exec|x|create)\s+\S|(?:^|[\s;&|("'`{])(?:npx|pnpx|bunx)(?:\.cmd|\.exe)?\s+\S|(?:^|[\s;&|("'`{/\\])(?:pip[\d.]*|uv)(?:\.exe)?\s+(?:-\S+\s+)*(?:install|add|pip\s+install|tool\s+(?:install|run))\s+\S|(?:^|[\s;&|("'`{/\\])uvx(?:\.exe)?\s+\S|(?:^|[\s;&|("'`{/\\])pipx(?:\.exe)?\s+(?:-\S+\s+)*(?:install|run|inject|runpip)\s+\S/i;
 /** Commands that rewrite a file in a way that can't be read here. */
 const REWRITERS = words('sed perl awk mv cp move copy rsync node python python3 ruby jq yq sponge dasel json patch curl wget tee new-item copy-item move-item');
 const MAX_DEPTH = 3;
@@ -65,7 +65,7 @@ const MAX_DEPTH = 3;
  *    foreign  it runs as someone else, or with a Node or variables that aren't this process's
  *    from     the folder the script stands in, when a flag names another; vars: the variables the command sets, '' when one can't be told
  *    run, bin a package downloaded to be run once; bare: an install of what package.json says; select: a workspace is chosen
- *    py       a pip or uv install (python.mjs pyCall), alone in its entry; seen: as `made`, but for the steps that only make or enter a
+ *    py       a pip, uv or pipx install (python.mjs pyCall), alone in its entry; seen: as `made`, but for the steps that only make or enter a
  *             virtual environment, which hold no settings; exe: the pip or python it names by path
  *    file     a package.json this command writes ({ path, text }), or patch: an apply_patch body
  *  `shell`: 'bash' (and sh, zsh), 'ps' (PowerShell) or 'cmd'. `exists` says whether a path it names is there: a move to a folder
@@ -232,6 +232,9 @@ export function installs(command, shell = 'bash', exists = () => true) {
       // `$VENV/bin/pip install x`, `$PYTHON -m pip install x`: which Python it is can't be told, so neither can its settings.
       const pip = /[\\/]pip[\d.]*(?:\.exe)?$/i.test(w[0].t) || /^\$\{?PIP\d?\}?$/i.test(w[0].t) ? w.slice(1) : w[1]?.t === '-m' && w[2]?.t === 'pip' ? w.slice(3) : null;
       if (pip) { python(pyCall('pip', pip), null, true); return; }
+      // `$HOME/.local/bin/uvx ruff`, `$DIR/uv add x`: which copy it is may not be known, but what it installs is.
+      const tool = /[\\/](uvx?|pipx)(?:\.exe)?$/i.exec(w[0].t);
+      if (tool && (how !== 'ps' || cmd.call) && pythonTool(lower(tool[1]), w.slice(1), full(cx, w[0]) === null)) return;
       // `$PM add x`: a package manager by its variable's name.
       if (/npm|yarn|bun|pkg|pm\b|manager/i.test(w[0].t) && /^(?:i|install|add)$/.test(w[1]?.t ?? '') && w.length > 2) unread(cx, w[0].t.slice(0, 40));
       if (how !== 'ps' || cmd.call) disk.made = true; // in PowerShell `$x` is a value, `& $x` a command
@@ -292,7 +295,7 @@ export function installs(command, shell = 'bash', exists = () => true) {
     if (managerOf(name)) return manager(name, args);
     if (isPyTool(name) && pythonTool(name, args)) return;
     // Another tool's environment: pip there has settings of its own.
-    if (/^(?:poetry|pipenv|pdm|rye|hatch|conda|mamba|micromamba|pipx)$/.test(name) && args[0]?.t === 'run') {
+    if (/^(?:poetry|pipenv|pdm|rye|hatch|conda|mamba|micromamba)$/.test(name) && args[0]?.t === 'run') {
       const i = args.findIndex((x, n) => x.ok && (isPip(progName(x.t)) || (isPython(progName(x.t)) && /^-[A-Za-z]*m$/.test(args[n + 1]?.t ?? '') && args[n + 2]?.t === 'pip')));
       if (i > 0) return elsewhere(args.slice(i), { foreign: true });
     }
@@ -352,6 +355,16 @@ export function installs(command, shell = 'bash', exists = () => true) {
     if (name === 'apply_patch' || name === 'applypatch') { const p = cmd.stdin ?? args[0]; if (p) push(cx, { patch: p.t }); if (!p?.ok || /npmrc|yarnrc|bunfig|pnpm-workspace/.test(p.t)) whole.changes = true; return; }
     if (name === 'xargs' && args.some((x, i) => x.ok && (isPip(progName(x.t)) || (progName(x.t) === 'uv' && /^(?:add|pip)$/.test(args[i + 1]?.t ?? '')) || (x.t === 'pip' && args[i - 1]?.t === '-m')))) { push(cx, { py: { tool: 'pip', specs: [], files: [], limits: [], urls: [], remote: [], unread: ['the names piped into it'] }, vars }); return; }
     if (name === 'xargs') {
+      // `xargs uvx ruff check`: what is piped in is the program's; `xargs uv tool install`: it is what to install.
+      const py = args.findIndex((x, i) => x.ok && (/^(?:uvx|pipx)$/.test(progName(x.t)) || (progName(x.t) === 'uv' && args[i + 1]?.t === 'tool')));
+      if (py >= 0) {
+        const call = args.slice(py), had = out.length;
+        elsewhere(call, {});
+        const one = out.slice(had).find((x) => x.py);
+        const verb = progName(call[0].t) === 'uvx' ? 'run' : call[progName(call[0].t) === 'pipx' ? 1 : 2]?.t;
+        if (one ? !one.py.then : /^(?:run|uvx|install|inject|runpip)$/.test(verb ?? '')) push(cx, { py: { ...NOTHING, unread: ['the names piped into it'] }, vars });
+        return;
+      }
       const at = args.findIndex((x) => x.ok && managerOf(progName(x.t)));
       if (at < 0) { disk.made = true; return; }
       const from = printed(cmd.from, how), pm = progName(args[at].t), rest = args.slice(at + 1);
@@ -390,11 +403,11 @@ export function installs(command, shell = 'bash', exists = () => true) {
       if (r.changes) { whole.py = true; disk.made = true; return; }
       const from = r.chdir ? { ...cx, dir: full(cx, r.chdir) } : cx;
       const file = (f) => ({ path: f.ok ? full(from, f) : null, says: f.t, ...(f.ok && cx.lost[key(cx, f.t)] === true ? { lost: true } : f.ok && cx.files[key(cx, f.t)]?.ok ? { text: cx.files[key(cx, f.t)].t, ...(cx.lost[key(cx, f.t)] ? { more: true } : {}) } : {}) });
-      push(cx, { py: { ...r, files: r.files.map(file), limits: r.limits.map(file), exe }, vars: { ...cx.env, ...env }, ...(r.dir ? { at: r.dir } : {}), ...(foreign ? { alien: true } : {}) });
+      push(cx, { py: { ...r, files: r.files.map(file), limits: r.limits.map(file), ...(r.script ? { script: file(r.script) } : {}), exe }, vars: { ...cx.env, ...env }, ...(r.dir ? { at: r.dir } : {}), ...(foreign ? { alien: true } : {}) });
       disk.venv();
     }
-    /** pip, python -m pip and uv; false for anything else Python runs, which is read as any other command. */
-    function pythonTool(tool, args) {
+    /** pip, uv, uvx and pipx, by name or through python -m; false for anything else Python runs, which is read as any other command. */
+    function pythonTool(tool, args, foreign) {
       const exe = /[\\/]/.test(w[0].t) ? full(cx, w[0]) : null;
       if (isPip(tool)) { python(pyCall('pip', args), exe); return true; }
       if (isPython(tool)) {
@@ -403,17 +416,37 @@ export function installs(command, shell = 'bash', exists = () => true) {
         if (!/^-[A-Za-z]*m$/.test(args[i]?.t ?? '')) return false;
         const mod = args[i + 1]?.t, rest = args.slice(i + 2);
         if (mod === 'pip') { const ver = /\d\.\d+$/.exec(tool)?.[0], r = pyCall('pip', rest); python(r && ver && !r.python ? { ...r, python: ver } : r, exe); return true; }
+        if (mod === 'uv' || mod === 'pipx') return pythonTool(mod, rest, foreign);
         if (mod === 'ensurepip') { disk.venv(); return true; }
         if (!/^(?:venv|virtualenv)$/.test(mod)) return false;
         for (const x of rest) { const p = x.t.startsWith('-') ? null : full(cx, x); if (p) disk.fresh.push(p); }
         disk.venv();
         return true;
       }
-      let i = 0;
-      while (args[i]?.t.startsWith('-')) i += /^--(?:project|directory|config-file|cache-dir|color|allow-insecure-host)$/.test(args[i].t) ? 2 : 1;
+      if (tool === 'pipx') {
+        const j = args.findIndex((x) => !x.t.startsWith('-')), verb = args[j], rest = args.slice(j + 1);
+        if (!verb || (verb.ok && /^(?:list|uninstall|uninstall-all|ensurepath|environment|completions|help|pin|unpin|interpreter)$/.test(verb.t))) disk.venv();
+        else if (!verb.ok) python({ ...NOTHING, tool: 'pipx', unread: [`pipx ${verb.t.slice(0, 40)}`] }, null, foreign);
+        else if (verb.t === 'run') return ran(pyCall('pipx', rest, 'run'), foreign, exe);
+        else if (verb.t === 'install' || verb.t === 'inject') python(pyCall('pipx', rest, verb.t), exe, foreign);
+        // pip in a program's own environment, which may have settings of its own.
+        else if (verb.t === 'runpip') elsewhere([{ t: 'pip', ok: true }, ...rest.slice(1)], { foreign: true });
+        else return false;
+        return true;
+      }
+      if (tool === 'uvx') return ran(pyCall('uv', args, 'run'), foreign);
+      const skip = (list) => { let n = 0; while (list[n]?.t.startsWith('-')) n += /^--(?:project|directory|config-file|cache-dir|color|allow-insecure-host|trusted-host|tls-ca-store)$/.test(list[n].t) ? 2 : 1; return n; };
+      const i = skip(args);
       const [lead, sub, rest] = [args.slice(0, i), args[i]?.t, args.slice(i + 1)];
-      if (sub === 'add') python(pyCall('uv', [...lead, ...rest], 'add'), null);
-      else if (sub === 'pip') { if (rest[0]?.t === 'install') python(pyCall('uv', [...lead, ...rest.slice(1)], 'pip'), null); else disk.venv(); }
+      if (sub === 'add') python(pyCall('uv', [...lead, ...rest], 'add'), null, foreign);
+      else if (sub === 'pip') { if (rest[0]?.t === 'install') python(pyCall('uv', [...lead, ...rest.slice(1)], 'pip'), null, foreign); else disk.venv(); }
+      else if (sub === 'tool') {
+        const j = skip(rest), verb = rest[j], words = [...lead, ...rest.slice(0, j), ...rest.slice(j + 1)];
+        if (verb && !verb.ok) python({ ...NOTHING, unread: [`uv tool ${verb.t.slice(0, 40)}`] }, null, foreign);
+        else if (/^(?:run|uvx)$/.test(verb?.t ?? '')) return ran(pyCall('uv', words, 'run'), foreign);
+        else if (verb?.t === 'install') python(pyCall('uv', words, 'tool'), null, foreign);
+        else disk.venv();
+      }
       else if (sub === 'run') {
         const at = rest.findIndex((x, n) => x.ok && (isPip(progName(x.t)) || (isPython(progName(x.t)) && rest[n + 1]?.t === '-m' && rest[n + 2]?.t === 'pip')));
         if (at < 0) return false;
@@ -421,6 +454,14 @@ export function installs(command, shell = 'bash', exists = () => true) {
       } else if (sub === 'init' || sub === 'venv') { for (const x of rest) { const p = x.t.startsWith('-') ? null : full(cx, x); if (p) disk.fresh.push(p); } disk.venv(); }
       else if (/^(?:python|lock|sync|remove|tree|export|version|cache|self|build|help)$/.test(sub ?? '')) disk.venv();
       else return false;
+      return true;
+    }
+    /** A program fetched and run: what it is, then what it is told to install (`uvx pip install x`). It may change anything, as npx's may. */
+    function ran(r, foreign, exe = null) {
+      if (!r) { disk.venv(); return true; }
+      python(r, exe, foreign);
+      if (r.then?.[0].ok && isTool(r.then[0].t)) elsewhere(r.then, { foreign: true });
+      disk.made = true;
       return true;
     }
     function ranFile(f, here) { const file = f.ok ? cx.files[key(cx, f.t)] : null; if (file) nested(file.t, 'bash', here); }
@@ -456,6 +497,8 @@ export function installs(command, shell = 'bash', exists = () => true) {
   const lost = reach.size > 100, folders = [...reach];
   return out.map((x) => (whole.branchy || x.unsure ? { ...x, ...(lost ? { dir: null } : {}), unsure: true, visited: [...new Set([...x.visited, ...folders])], ...(whole.branchy ? { regs: [...x.regs, ...whole.regs.map(({ cli: _cli, ...y }) => y)] } : {}) } : x));
 }
+/** A Python install of which nothing could be read but that it is one. */
+const NOTHING = { tool: 'uv', specs: [], files: [], limits: [], urls: [], remote: [], unread: [] };
 const ROOTED = /^(?:[\\/]|[A-Za-z]:|\0)/;
 /** Around a folder in a path: the top of the git repo that folder is in (lib.mjs finds it). */
 export const GIT_ROOT = '\0';
