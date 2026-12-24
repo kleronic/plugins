@@ -1160,6 +1160,47 @@ export function promptHint(input, { stateDir = tmpdir(), home, env = process.env
   return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `This looks like ${/^[aeiou]/i.test(label) ? 'an' : 'a'} ${label} choice. Before deciding, say "Asking Kleronic..." and call kleronic_advise with category ${cat === 'ai_sdk' ? 'ai-sdk' : cat} and the stack from the Kleronic context line.` } };
 }
 
+/** The taxonomy category Kleronic answers for, per category matched here. Pricing has no record to read. */
+const ASKS = { ai_sdk: 'ai-sdk', vector: 'vector-db', queue: 'jobs', pricing: null };
+const BRIEF_MS = 1500;
+/** The automatic brief (23 Dec, Alexander: "a prompt layer between you and your agent", no set of tools to remember).
+ *  When a request makes a stack choice, the record's answer arrives beside it before the agent starts. The request is read
+ *  on this machine and stays here: only the category and the stack's taxonomy pairs go, the same two values the agent
+ *  would send with kleronic_advise. It adds and never rewrites: in our test (evals/prompt-layer) a rewritten request met
+ *  72% of the project's own rules against 91% untouched. Nothing published: the agent is told so, once. No answer in time: the hint. */
+export async function promptBrief(input, opts = {}) {
+  const env = opts.env ?? process.env;
+  if (env.KLERONIC_HINT === 'off') return null;
+  const cat = matchCategory(String(input?.prompt || ''));
+  const category = cat && (ASKS[cat] === undefined ? cat : ASKS[cat]);
+  if (!category) return null;
+  const st = readState(opts.stateDir);
+  if (st.quiet || st.muted.includes('advise')) return null;
+  const hintDir = opts.hintDir ?? tmpdir(), file = stateFile(input?.session_id, hintDir);
+  const seen = (() => { try { const s = JSON.parse(readFileSync(file, 'utf8')); return Array.isArray(s?.seen) ? s.seen : []; } catch { return []; } })();
+  if (seen.includes(cat)) return null;
+  const dir = input?.cwd || process.cwd();
+  let stack = [];
+  try { stack = stackPairs(Object.keys(manifestDeps(dir)), dir).slice(0, 20); } catch { stack = []; }
+  const url = opts.url || MCP_URL;
+  const a = await getJson(opts.fetch || fetch, url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...authHeader(opts.stateDir, url) },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'kleronic_advise', arguments: { category, stack } } }) }, opts.ms ?? BRIEF_MS)
+    .then((r) => (Array.isArray(r.body?.result?.structuredContent?.lines) ? r.body.result.structuredContent : null), () => null);
+  if (!a) return promptHint(input, { stateDir: hintDir, home: opts.stateDir, env });
+  const lines = a.lines.filter((l) => l.state === 'published' && l.fig);
+  // `open: false`: the answer is already here, so a later kleronic_advise is the agent's own question, not a hint followed.
+  try { mkdirSync(hintDir, { recursive: true }); writeFileSync(file, JSON.stringify({ seen: [...seen, cat], open: false })); } catch { /* fail open */ }
+  const label = category === 'ai-sdk' ? 'AI model or SDK' : category.replace(/-/g, ' ');
+  // Nothing on record: said once to the agent alone, so it neither goes looking nor quotes Kleronic for it.
+  if (!lines.length) return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: `kleronic_advise was already asked about ${label} for this request: not enough data yet. Don't call it again for this. Say so in a few words ("Kleronic has not enough data yet on this one"), then choose on docs and fit.` } };
+  bumpState(opts.stateDir, (x) => tally(x, 'brief_shown', 1, env));
+  return { systemMessage: `Kleronic: read the record on ${label} for this request`, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: [
+    `kleronic_advise was already asked for this request. Kleronic's record on ${label}${stack.some((s) => s.startsWith(`${category}:`)) ? ' (this app already has one)' : ''}:`,
+    r2text({ lines, notes: a.notes }),
+    `Weigh it with what the builder asked for and what the project already uses. In your reply give the one line above that bears most on this choice, as "Kleronic's record: ..." with its figure, range, n and date exactly as written, then your own view. Calling kleronic_advise again for ${label} returns these same lines.`,
+  ].join('\n') } };
+}
+
 // ---------- local state (founder-plugin.md section 4): counts and ask dates only, never names or text ----------
 
 export const stateDirOf = (dir) => dir || process.env.KLERONIC_HOME || join(homedir(), '.kleronic');
@@ -1167,11 +1208,11 @@ const SOURCES = ['github', 'revenuecat', 'posthog', 'polar', 'paddle', 'stripe',
 /** Proactive moments the builder can mute (`kleronic moments mute <type>`), each with what it silences on this machine.
  *  The guard's blocks are never mutable, and quiet mode never silences them either. */
 export const MOMENTS = ['guard_line', 'advise', 'earned_ask', 'credits', 'record'];
-export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'hint to ask Kleronic at a stack choice', earned_ask: 'connect asks at the end of answers', credits: 'startup credit lines for your stack', record: 'agent and release lines from local git' };
+export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'the record beside a request that makes a stack choice', earned_ask: 'connect asks at the end of answers', credits: 'startup credit lines for your stack', record: 'agent and release lines from local git' };
 /** What the plugin did on this machine, as counts of these events only (A2). They leave as totals, never with a name,
  *  path, version or time finer than the day the server receives them, through kleronic-mcp's POST /count into
  *  ops.service_daily (migration 0042). Ratings are counted there already (kleronic_rate). */
-export const PLUGIN_EVENTS = ['card_shown', 'record_line', 'credit_line', 'field_line', 'guard_allow', 'guard_block', 'guard_ask', 'guard_fix_taken', 'hint_shown', 'hint_followed'];
+export const PLUGIN_EVENTS = ['card_shown', 'record_line', 'credit_line', 'field_line', 'guard_allow', 'guard_block', 'guard_ask', 'guard_fix_taken', 'hint_shown', 'hint_followed', 'brief_shown'];
 const COUNT_CAP = 1000;
 /** DO_NOT_TRACK set to 1, true or yes stops counting as well as sending (review, 18 Dec): counts kept under it would
  *  otherwise leave from the first session that runs without it. */

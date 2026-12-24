@@ -18,6 +18,8 @@ Kleronic knows what happened after agents chose, in the public repos they work o
 | The builder says a Kleronic figure is wrong, or an answer helped or didn't | `kleronic_rate`, without looking it up again |
 | The builder says no to connecting a source | `kleronic_connect` with `action: "decline"` |
 
+When the request arrives with "kleronic_advise was already asked", that is the answer to that call: use it as if you had called, and don't call it again for that category.
+
 Not for bug fixes, copy, styling, parts of the app (a login button), utilities, questions about the code or refactors that choose nothing. Once per choice a session.
 
 Adding or upgrading a package needs no call: the guard checks every install and package.json edit by itself. Call `kleronic_check_packages` only when the builder asks about a package, or the guard said it couldn't check one. Write package names and versions out in the command: a name in a variable can't be checked.

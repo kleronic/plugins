@@ -8,7 +8,7 @@ export type Opts = { platform?: string; fetch?: FetchLike; ms?: number; budgetMs
 export type State = { blocks: number; lines: number; declined: Record<string, number>; asked: Record<string, string>; quiet: boolean; muted: string[]; firstShown?: string;
   credits: import('./credits.mjs').Answers; creditsShown: Record<string, string>; creditAsked?: string;
   counts: Partial<Record<PluginEvent, number>>; fixPending: Record<string, number>; countsOff?: true };
-export type PluginEvent = 'card_shown' | 'record_line' | 'credit_line' | 'field_line' | 'guard_allow' | 'guard_block' | 'guard_ask' | 'guard_fix_taken' | 'hint_shown' | 'hint_followed';
+export type PluginEvent = 'card_shown' | 'record_line' | 'credit_line' | 'field_line' | 'guard_allow' | 'guard_block' | 'guard_ask' | 'guard_fix_taken' | 'hint_shown' | 'hint_followed' | 'brief_shown';
 export type HookOut = { hookSpecificOutput?: Record<string, any>; systemMessage?: string; ms?: number } | null;
 export type HookInput = { tool_name?: string; tool_input?: { command?: string; file_path?: string; content?: string; old_string?: string; new_string?: string; replace_all?: boolean; edits?: { old_string: string; new_string: string; replace_all?: boolean }[]; action?: string; source?: string; stage?: string; age?: string }; tool_response?: any; cwd?: string; prompt?: string; session_id?: string; turn_id?: string };
 
@@ -45,6 +45,7 @@ export function sessionCard(input: HookInput, opts?: Opts): Promise<HookOut>;
 export function matchCategory(prompt: string): string | null;
 export function stateFile(sessionId: string | undefined, dir?: string): string;
 export function promptHint(input: HookInput, opts?: { stateDir?: string; home?: string; env?: Record<string, string | undefined> }): HookOut;
+export function promptBrief(input: any, opts?: any): Promise<any>;
 export const HINTED: Set<string>;
 export function runHook(fn: (input: any, opts?: any) => Promise<HookOut> | HookOut, opts?: any, read?: string): Promise<void>;
 export const MCP_URL: string;
