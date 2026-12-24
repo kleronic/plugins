@@ -17,6 +17,7 @@ export function affects(vuln: any, name: string, version: string): boolean | nul
 export type Fix = { kind: 'fix'; version: string; tier: 'same' | 'older' | 'major' | 'older-major' } | { kind: 'none' } | { kind: 'unknown'; why: string };
 export function safeFix(name: string, version: string, vulns: any[], versions: Record<string, { deprecated?: unknown }> | null | undefined): Fix;
 export function findFix(name: string, version: string | undefined, opts?: { fetch?: FetchLike; ms?: number; meta?: any; seen?: any[] }): Promise<Fix>;
+export function osvAll(f: FetchLike, name: string, ms: number, ecosystem?: 'npm' | 'PyPI'): Promise<any[] | null>;
 export function editDistance(a: string, b: string): number;
 export function getJson(fetchImpl: FetchLike, url: string, init: any, ms: number): Promise<{ status: number; body?: any }>;
 export type Verdict = null | Block;
@@ -31,6 +32,7 @@ export function sayName(n: unknown): string;
 export function sayVersion(v: unknown): string;
 export function sayId(id: unknown): string;
 export function sayText(t: unknown, n?: number): string;
+export function sayNotice(t: unknown, n?: number): string;
 export const EXACT: RegExp;
 export function enc(name: string): string;
 export function pool<T, R>(items: readonly T[], n: number, fn: (x: T, i: number) => Promise<R> | R): Promise<R[]>;

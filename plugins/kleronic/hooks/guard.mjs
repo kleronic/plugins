@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // PreToolUse install guard. Thin entry; logic and its tests live in lib.mjs. It runs before every command and file edit, so
-// one that can't add a package (no package manager, encoded command or package.json in it) ends here, before lib.mjs loads.
+// one that can't add a package (no package manager, encoded command, package.json or Python requirements in it) ends here, before lib.mjs loads.
 //
 // The check runs in a process of its own with a limit on its memory, and this one keeps the time. A hook that crashes, or that
 // Claude Code stops at its 10 s limit, lets the install through as if it were clean; so a check that can't start, fails, runs out of memory, or has
@@ -22,8 +22,8 @@ if (process.argv[2] === 'check') {
   try { input = JSON.parse(raw); } catch { /* nothing to check */ }
   const t = input?.tool_input ?? {};
   const says = typeof t.command === 'string' ? t.command : String(t.input ?? t.patch ?? '');
-  if (/^(?:Bash|PowerShell|Monitor)$/.test(input?.tool_name) ? /npm|npx|pnpx|yarn|bun|expo|package\.json|(?:powershell|pwsh)\b[^\n]*\s-e/i.test(says)
-    : input?.tool_name === 'apply_patch' ? /package\.json/.test(says) : /(?:^|[\\/])package\.json$/.test(String(t.file_path ?? ''))) {
+  if (/^(?:Bash|PowerShell|Monitor)$/.test(input?.tool_name) ? /npm|npx|pnpx|yarn|bun|expo|package\.json|\bpip[\d.]*\b|\buv\b|(?:powershell|pwsh)\b[^\n]*\s-e/i.test(says)
+    : input?.tool_name === 'apply_patch' ? /package\.json|pyproject\.toml|requirements/i.test(says) : /(?:^|[\\/])(?:package\.json|pyproject\.toml|[^\\/]*requirements[^\\/]*\.(?:txt|in)|requirements[\\/][^\\/]+\.(?:txt|in))$/i.test(String(t.file_path ?? ''))) {
     let said = false, out = '';
     const say = (text) => { if (said) return; said = true; clearTimeout(timer); if (text !== 'null') process.stdout.write(text); };
     // Codex has no question to ask: it is told instead, and goes ahead (lib.mjs guard).

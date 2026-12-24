@@ -136,8 +136,11 @@ const publicSrc = (u) => typeof u === 'string' && PUBLIC_URL.test(u);
 
 // ---------- package-lock.json / npm-shrinkwrap.json ----------
 
+/** The last lockfile parsed: a workspace's folders all read the one at its root. */
+let json0 = { text: null, j: null };
 function npmLock(text, names, _deps, rel) {
-  const j = JSON.parse(text);
+  if (json0.text !== text) json0 = { text, j: JSON.parse(text) };
+  const { j } = json0;
   const out = {};
   // A workspace member has its own entry under "packages"; a folder without one isn't installed from this lockfile.
   if (rel && !(j.packages && typeof j.packages[rel] === 'object')) return out;

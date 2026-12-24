@@ -10,4 +10,4 @@ export function npmProjects(dir: string): string[] | null;
 export function registryLines(dir: string): string[] | null;
 export function settingsOf(vars: Record<string, string> | undefined): Record<string, string> | null;
 export function registryAnswers(dir: string, o: AskOpts & { session?: string; stateDir: string; own?: string[] }): Promise<Record<string, Answer>>;
-export function shellSets(home?: string): boolean;
+export function shellSets(home?: string, names?: RegExp, env?: Record<string, string | undefined>): boolean;

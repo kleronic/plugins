@@ -159,8 +159,9 @@ export async function registryAnswers(dir, { lines = [], flags = [], env = {}, s
 
 /** Files the person's shell reads at its start: a registry set there that this process doesn't have was set for the shell the
  *  command runs in, and not for the question asked here. */
-export function shellSets(home = homedir()) {
+export function shellSets(home = homedir(), names = /(?:p?npm_config_|YARN_|BUN_CONFIG_|XDG_CONFIG_HOME)[\w:@.-]*/, env = process.env) {
+  const sets = new RegExp(`^[ \\t]*(?:export[ \\t]+|set[ \\t]+(?:-\\w+[ \\t]+)*|\\$env:)?(${names.source})[ \\t=]`, 'gim');
   const files = ['.zshenv', '.zprofile', '.zshrc', '.bash_profile', '.bash_login', '.profile', '.bashrc', '.config/fish/config.fish', 'Documents/PowerShell/Microsoft.PowerShell_profile.ps1', 'Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1'];
   try { for (const f of readdirSync(join(home, '.config/fish/conf.d')).slice(0, 100)) files.push(`.config/fish/conf.d/${f}`); } catch { /* no fish */ }
-  return files.some((f) => { const t = existsSync(join(home, f)) ? readPlain(join(home, f), 1 << 20, { own: true }) : ''; return t === null || [...(t ?? '').matchAll(/^[ \t]*(?:export[ \t]+|set[ \t]+(?:-\w+[ \t]+)*|\$env:)?((?:p?npm_config_|YARN_|BUN_CONFIG_|XDG_CONFIG_HOME)[\w:@.-]*)[ \t=]/gim)].some((m) => process.env[m[1]] === undefined); });
+  return files.some((f) => { const t = existsSync(join(home, f)) ? readPlain(join(home, f), 1 << 20, { own: true }) : ''; return t === null || [...(t ?? '').matchAll(sets)].some((m) => env[m[1]] === undefined); });
 }

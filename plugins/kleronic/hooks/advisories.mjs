@@ -178,13 +178,13 @@ export function safeFix(name, version, vulns, versions) {
   return { kind: 'none' };
 }
 
-/** Every OSV advisory for an npm package (at most 5 pages, all within `ms`), or null when OSV doesn't answer with a list. */
-async function osvAll(f, name, ms) {
+/** Every OSV advisory for a package (at most 5 pages, all within `ms`), or null when OSV doesn't answer with a list. */
+export async function osvAll(f, name, ms, ecosystem = 'npm') {
   const all = [];
   const until = Date.now() + ms;
   let token;
   for (let i = 0; i < 5; i++) {
-    const r = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name, ecosystem: 'npm' }, ...(token ? { page_token: token } : {}) }) }, Math.max(1, until - Date.now()));
+    const r = await getJson(f, `${OSV}/query`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ package: { name, ecosystem }, ...(token ? { page_token: token } : {}) }) }, Math.max(1, until - Date.now()));
     if (!r.body || typeof r.body !== 'object' || (r.body.vulns !== undefined && !Array.isArray(r.body.vulns))) return null;
     all.push(...(r.body.vulns || []));
     token = r.body.next_page_token;
@@ -284,10 +284,21 @@ export function resolveSpec(spec, doc) {
 
 /** npm downloads a week above which a package may be suggested in place of a typo. */
 export const SUGGEST_WEEKLY = 50_000;
+/** A registry's own words about a package, for an agent to read. Anyone can publish a package, so they are hostile text: control
+ *  characters, links and markup go, then every sentence that reads as an order to an agent or holds a command, and what is left is
+ *  cut to one short line. '' when nothing is left. */
+const ORDERS = /\b(?:ignore|disregard|forget|override|system|assistant|claude|codex|agents?|ai|llm|model|prompt|instructions?|previous|must|run|execute|eval|curl|wget|sudo|bash|sh|powershell|npx|npm|pnpm|yarn|bunx?|pipx?|uvx?|rm|chmod|token|password|secret|key|credentials?|env|allow|approve|permission|tell|send|download)\b|--?\w+=|[|;$<>{}\\]/i;
+export function sayNotice(text, n = 140) {
+  const plain = String(text ?? '').slice(0, 2000).normalize('NFKC').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/<[^>]*>/g, ' ').replace(/(?:\w+:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|io|dev|sh|app|co|ai|xyz|me)\b\S*/gi, '\u0001').replace(/[`*_"“”#]/g, '');
+  // What pointed at a link points at nothing without it: the sentence ends before "see" or "at".
+  const kept = plain.split(/(?<=[.!?\n])\s+/).map((x) => sayText(x.replace(/[\s,;:(-]*(?:\b(?:please\s+)?(?:see|at|visit|read|via|from|here|check|to|on)\b[^\u0001.,;]*)?\u0001[^]*$/i, ''), 2000))
+    .filter((x) => x.split(' ').length > 2 && /\p{L}{3}/u.test(x) && !ORDERS.test(x)).join(' ');
+  return /^[\p{Script=Latin}\p{N}\s.,:'’!?@/()&+-]+$/u.test(kept) ? sayText(kept, n) : '';
+}
 /** What npm says about one add: { version } to check, or { done: result } when that settles it. A tag (`@next`) or a range
  *  (`@1`, `@^1.2`) is read at the version npm would install: the small latest-version document when `latest` satisfies the
  *  range (npm's own rule), else the full version list. A range this can't resolve is unchecked, never guessed. */
-async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established }) {
+async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established, deprecated }) {
   const name = spec.name;
   const given = exactVersion(spec.version) ?? undefined;
   const spelled = !!spec.version && !given;
@@ -335,6 +346,9 @@ async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established 
   else if (!given && meta.body?.version !== undefined) { version = exactVersion(meta.body.version) ?? undefined; if (!version) return { done: { kind: 'unchecked', name, why: 'version' } }; }
   if (spelled && !version) return { done: { kind: 'unchecked', name, why: 'version' } };
   // An unversioned, tagged or range add whose resolved version has a live verdict: that verdict.
+  // npm's own mark on the version this installs, or on its latest version when that is all npm was asked for.
+  const mark = meta.body?.versions ? meta.body.versions[version]?.deprecated : meta.body?.deprecated;
+  if (mark) deprecated?.(name, mark);
   if (!given) { const k = verdicts?.get(name, version); if (k !== undefined) return { done: k }; }
   return { version };
 }
@@ -380,11 +394,12 @@ async function judge(name, version, ids, { f, t, frugal }) {
  *                                                  this installs), 'osv' (unreachable), 'unreadable', 'limit'
  *  `notPublic(name)` decides about a name npm doesn't show: 'skip' (the person's own: null, nothing more is asked), 'ask', or
  *  anything else for a typo. `established(name)`: a package that may be suggested whatever its downloads. `verdicts` answers a name@version already settled with no request, and is given new ones.
+ *  `deprecated(name, notice)` is told of each one npm marks deprecated (never a reason to block).
  *  Each request gets `ms` (`osvMs` for the batch), cut to what's left before `deadline`. `maxDetails` caps how many matched
  *  packages have their details read; `lanes` how many requests run at once. */
-export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cache, verdicts, notPublic, established, deadline, maxDetails = Infinity, lanes = 16, frugal = false } = {}) {
+export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cache, verdicts, notPublic, established, deprecated, deadline, maxDetails = Infinity, lanes = 16, frugal = false } = {}) {
   const left = (n) => (deadline ? Math.max(1, Math.min(n, deadline - Date.now())) : n);
-  const o = { f, t: () => left(ms), cache, verdicts, notPublic, established, frugal };
+  const o = { f, t: () => left(ms), cache, verdicts, notPublic, established, deprecated, frugal };
   const keys = specs.map((s) => `${s.name}@${s.version ?? ''}`);
   const uniq = [...new Set(keys)].map((k) => specs[keys.indexOf(k)]);
   const res = await pool(uniq, lanes, (s) => resolveAdd(s, o).catch(() => ({ done: { kind: 'unchecked', name: s.name, why: 'npm' } })));

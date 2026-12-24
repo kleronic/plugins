@@ -1,6 +1,6 @@
 ---
 name: kleronic
-description: Consult Kleronic, the field record of what coding agents picked in public repos, what was kept at 90 days and what replaced it, before every stack decision. Use before choosing or replacing hosting or a deploy target, payments or subscriptions, auth, a database or backend, an AI model or provider, email, analytics, storage, jobs, search, monitoring or any other service; when stuck on a problem other projects have solved; when credits or a service's cost come up; on /kleronic, "ask Kleronic" or questions about the builder's own app.
+description: Consult Kleronic, the field record of what is in the public repos coding agents work on, what was kept at 90 days and what replaced it, before every stack decision. Use before choosing or replacing hosting or a deploy target, payments or subscriptions, auth, a database or backend, an AI model or provider, email, analytics, storage, jobs, search, monitoring or any other service; when stuck on a problem other projects have solved; when credits or a service's cost come up; on /kleronic, "ask Kleronic" or questions about the builder's own app.
 ---
 
 # Kleronic
@@ -22,7 +22,7 @@ When the request arrives with "kleronic_advise was already asked", that is the a
 
 Not for bug fixes, copy, styling, parts of the app (a login button), utilities, questions about the code or refactors that choose nothing. Once per choice a session.
 
-Adding or upgrading a package needs no call: the guard checks every install and package.json edit by itself. Call `kleronic_check_packages` only when the builder asks about a package, or the guard said it couldn't check one. Write package names and versions out in the command: a name in a variable can't be checked.
+Adding or upgrading a package needs no call: the guard checks npm, pnpm, yarn and bun installs, `pip install`, `uv add` and `uv pip install`, and edits to package.json, requirements files and pyproject.toml by itself. It doesn't check Poetry, pipx, `uvx`, `uv sync` or `pip install .`: say so if it matters. Call `kleronic_check_packages` only when the builder asks about a package, or the guard said it couldn't check one. Write package names and versions out in the command: a name in a variable can't be checked.
 
 In Codex the guard runs once the builder has trusted the plugin's hooks. It blocks there too but can't stop to ask: when it says something wasn't checked, the command has gone ahead, so tell the builder and check it with `kleronic_check_packages`.
 
