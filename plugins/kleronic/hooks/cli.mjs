@@ -8,6 +8,7 @@ import { readJson } from './safe.mjs';
 import { sendsMarkdown } from './sends.mjs';
 import { spawn } from 'node:child_process';
 import { readdirSync, rmSync } from 'node:fs';
+import { clearOld } from './finish-state.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fitScreen, readRecord, releasesScreen } from './history.mjs';
@@ -248,6 +249,7 @@ async function del(io, args) {
   // Turning counts off is a choice, not data: deleting everything must not turn them back on (review, 18 Dec).
   const keepOff = readState(io.home).countsOff === true;
   for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'osv-down.json', 'apps.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  clearOld(dir, Date.now(), true);
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
   if (keepOff) bumpState(io.home, (st) => { st.countsOff = true; });
   io.out([`${pad('Deleted')}${server}.`, `${pad('')}This machine's Kleronic files are gone${keepOff ? ' (counts stay off)' : ''}. Public repos stay measured as public software, keyed, like any other.`,

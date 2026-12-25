@@ -21,6 +21,8 @@ import { parsePy, pinned } from './pep440.mjs';
 import { pyFromCommand, pyFromEdit, pyPlan, replacePy } from './pyguard.mjs';
 import { checkPy, fixWhyPy, pyKey } from './pypi.mjs';
 import { isPyFile, parseReq, tomlReqs } from './python.mjs';
+import { noteTold, toldKey } from './finish-state.mjs';
+import { saysElsewhere } from './setup-says.mjs';
 import { alternatives, CONFIG_MAX, inProject, program, readJson, readPlain, real, refused, there, wild } from './safe.mjs';
 import { GIT_ROOT, installs, PUBLIC_NPM, replaceSpec, specOf } from './shell.mjs';
 export { parseInstall } from './shell.mjs';
@@ -341,7 +343,7 @@ export function visibilityCache(sessionId, stateDir, now = Date.now()) {
  *  id, severity, fix version, or for a typo the public name npm's search suggested), never the name looked up. Kept on disk only for a real hook run (a session id); in memory otherwise. */
 export const VERDICT_TTL_MS = 6 * 3600e3;
 export const CLEAN_TTL_MS = 3600e3;
-const ttlOf = (r) => (r === 'c' ? CLEAN_TTL_MS : r?.kind === 'missing' ? MISSING_TTL_MS : VERDICT_TTL_MS);
+const ttlOf = (r) => (r === 'c' || r?.kind === 'lesser' ? CLEAN_TTL_MS : r?.kind === 'missing' ? MISSING_TTL_MS : VERDICT_TTL_MS);
 /** A name npm doesn't have is kept only 10 minutes: an agent retrying the same typo is answered at once, and a package
  *  someone publishes is seen soon after. Kept or not, a missing name is only ever blocked, never let through. */
 export const MISSING_TTL_MS = 10 * 60e3;
@@ -358,6 +360,7 @@ export function verdictCache(sessionId, stateDir, now = Date.now()) {
   /** What a verdict may hold, re-checked on every read: anything else is a miss, never a verdict. */
   const okVer = (n, x) => (String(n).startsWith('pypi:') ? !!parsePy(x) : !!exactVersion(x));
   const valid = (r, n = '') => r === 'c' || (r && typeof r === 'object' && (
+    (r.kind === 'lesser' && /^[\w.:-]{1,80}$/.test(String(r.id)) && (r.fix === undefined || r.fix.kind === 'none' || (r.fix.kind === 'fix' && r.fix.tier === 'same' && okVer(n, r.fix.version)))) ||
     (r.kind === 'missing' && (r.suggestion === undefined || (NAME.test(String(r.suggestion)) && String(r.suggestion).length <= 214)))
     || (r.kind === 'malware' && /^MAL-[\w.-]{1,60}$/.test(String(r.id)))
     || (r.kind === 'cve' && /^[\w.:-]{1,80}$/.test(String(r.id)) && ['HIGH', 'CRITICAL'].includes(r.sev) && r.fix && (
@@ -369,9 +372,18 @@ export function verdictCache(sessionId, stateDir, now = Date.now()) {
       const e = v[key(n, ver)];
       if (!e || !Number.isFinite(e.at) || !valid(e.r, n) || now - e.at > Math.min(ttlOf(e.r), ver === '*' ? MISSING_TTL_MS : VERDICT_TTL_MS) || e.at > now + 60e3) return undefined;
       if (ver === '*' !== (e.r?.kind === 'missing')) return undefined;
-      if (e.r === 'c') return null;
+      if (e.r === 'c' || e.r.kind === 'lesser') return null;
       if (e.r.kind === 'missing') return { kind: 'missing', name: n, ...(e.r.suggestion ? { suggestion: e.r.suggestion } : {}) };
       return e.r.kind === 'malware' ? { kind: 'malware', name: n, id: e.r.id } : { kind: 'cve', name: n, version: ver, id: e.r.id, sev: e.r.sev, fix: e.r.fix };
+    },
+    /** What a clean verdict left out: Low or Moderate advisories, with the version that clears them once that was looked up. */
+    lesser: (n, ver) => {
+      const e = okVer(n, ver) ? v[key(n, ver)] : undefined;
+      return e?.r?.kind === 'lesser' && valid(e.r, n) ? { kind: 'lesser', id: e.r.id, ...(e.r.fix ? { fix: e.r.fix } : {}) } : undefined;
+    },
+    setLesser: (n, ver, r) => {
+      const kept = { kind: 'lesser', id: r.id, ...(r.fix ? { fix: r.fix.kind === 'fix' ? { kind: 'fix', version: r.fix.version, tier: 'same', clear: true } : { kind: 'none' } } : {}) };
+      if (okVer(n, ver) && valid(kept, n)) { v[key(n, ver)] = { at: now, r: kept }; dirty = true; }
     },
     set: (n, ver, r) => {
       if (!okVer(n, ver) && !(ver === '*' && r?.kind === 'missing')) return;
@@ -473,7 +485,7 @@ function members(root, globs) {
 const DEP_KEYS = ['dependencies', 'devDependencies', 'optionalDependencies'];
 const depsIn = (text) => { const j = JSON.parse(text.replace(/^\uFEFF/, '')); return Object.assign(Object.create(null), ...DEP_KEYS.map((k) => (j?.[k] && typeof j[k] === 'object' ? j[k] : {}))); };
 /** A range too long to be one a person wrote is a version nothing matches: asked about, never passed over. */
-const depSpec = (n, v) => (typeof v !== 'string' || /^(?:catalog|portal|patch):/.test(v) || !isName(n) ? null : v.length > 200 && !/[:/]/.test(v) ? { name: n, version: 'unreadable-range' } : specOf(v.trim() ? `${n}@${v.trim()}` : n));
+export const depSpec = (n, v) => (typeof v !== 'string' || /^(?:catalog|portal|patch):/.test(v) || !isName(n) ? null : v.length > 200 && !/[:/]/.test(v) ? { name: n, version: 'unreadable-range' } : specOf(v.trim() ? `${n}@${v.trim()}` : n));
 const readText = (file, max) => (readPlain(file, max) ?? '').replace(/\r\n/g, '\n');
 /** What a package.json gains between two texts: the added or changed names and versions, or null when either isn't JSON. */
 function gained(before, after) {
@@ -591,7 +603,7 @@ export function commandAdds(command, cwd, shell) {
   return groups.length || py.length ? { groups, py } : null;
 }
 const hasBin = (dir, bin) => { for (let d = dir; ; d = dirname(d)) { if (existsSync(join(d, 'node_modules', '.bin', bin))) return true; if (dirname(d) === d) return false; } };
-const fits = (version, range) => !/^[~^=v<>\d]/.test(String(range).trim()) || resolveSpec(String(range).trim(), { 'dist-tags': {}, versions: { [version]: {} } }) === version;
+export const fits = (version, range) => !/^[~^=v<>\d]/.test(String(range).trim()) || resolveSpec(String(range).trim(), { 'dist-tags': {}, versions: { [version]: {} } }) === version;
 /** What package.json asks for that its lockfile doesn't have, or has at a version outside the range asked for: what a bare
  *  `npm install` in that folder would download anew, however it got into the file. The other packages of a workspace aren't read. Nothing when there is no lockfile, or one that can't be read: then nothing says what is new. */
 function notLocked(dir) {
@@ -606,7 +618,7 @@ function notLocked(dir) {
  *  the person is asked; dropped without a word when it comes from a private one, is one of the workspace's own packages, or its
  *  manifest or lockfile gets it from somewhere else. The config files read here (loadRegistryConf) only ever say "private". A
  *  `loose` name is sent for being on a list alone. `opts.listed`: only listed names are wanted, so nothing is asked. */
-async function sendable(g, cwd, opts = {}) {
+export async function sendable(g, cwd, opts = {}) {
   const at = g.dir ?? cwd;
   const ws = workspaceOf(at), deps = manifestDeps(at);
   const local = new Set((ws?.members ?? []).map((m) => m.name));
@@ -788,6 +800,9 @@ export async function guard(input, opts = {}) {
   const went = new Set(), net = opts.fetch || fetch;
   const watched = (url, init) => { for (const n of namesIn(url, init?.body)) went.add(n); return net(url, init); };
   const groups = await Promise.all(found.map(async (g) => ({ ...g, ...await sendable(g, cwd, { ...opts, session: input.session_id }) })));
+  // A line written into a list is installed later, perhaps by a Dockerfile or a CI job that names another index (review of 25 Dec): then
+  // only well-known names are looked up and the rest are asked about.
+  for (const g of pyFound) if (g.edit && !g.loose && saysElsewhere(process.env.CLAUDE_PROJECT_DIR || cwd, g.dirs).py) g.loose = true;
   const py = pyPlan(pyFound, opts.py);
   // Upgrade detection (review M4): what the manifests held before this command, for the field line after it.
   if (!edit) stash(command, Object.assign({}, ...groups.map((g) => priorVersions(g.pub, g.dir ?? cwd))), opts.stateDir, opts.now);
@@ -880,6 +895,8 @@ export async function guard(input, opts = {}) {
   if (noFix.length) {
     // Nothing to run instead, so not a block (plan: blocks name the safe version); the person decides.
     const { r } = noFix[0], more = noFix.slice(1);
+    // The person is asked here, once: the check of the finished app doesn't ask it again.
+    noteTold(input.session_id, noFix.map((x) => toldKey('flaw', x.g.py ? pyKey(x.r.name) : x.r.name)), opts.stateDir);
     asks.push({ lines: [...noFix.map((x) => ['No fix', `${pair(x.r.name, x.r.version, x.g)} has a ${sevName(x.r.sev)} ${x.r.id}`]), ['Why', `every ${more.length ? 'version of each' : `${r.name} version`} has a High or Critical advisory`],
       ['Allow', `only if you accept that risk; ${nothing}`]], says: `no version of ${noFix.map((x) => x.r.name).join(', ')} is clear of High and Critical advisories` });
   }
@@ -1009,29 +1026,18 @@ export function appFolders(dir, ws, { max = CARD_MAX_FOLDERS, ms = FOLDERS_MS } 
 /** The command that adds one version in one folder, as the project's own package manager spells it. A folder whose name isn't plain
  *  is never written into a command (a repo chooses its folder names). */
 const ADD = { npm: 'npm i', pnpm: 'pnpm add', yarn: 'yarn add', bun: 'bun add' };
-const PLAIN_PATH = /^(?![-/])(?!.*\.\.)[\w@./-]{1,80}$/;
-const addIn = (spec, at, tool, top = '') => (!at ? `${ADD[tool] ?? ADD.npm}${top} ${spec}` : PLAIN_PATH.test(at) ? `cd ${at} && ${ADD[tool] ?? ADD.npm} ${spec}` : `${ADD[tool] ?? ADD.npm} ${spec} in that folder`);
+export const PLAIN_PATH = /^(?![-/])(?!.*\.\.)[\w@./-]{1,80}$/;
+export const addIn = (spec, at, tool, top = '') => (!at ? `${ADD[tool] ?? ADD.npm}${top} ${spec}` : PLAIN_PATH.test(at) ? `cd ${at} && ${ADD[tool] ?? ADD.npm} ${spec}` : `${ADD[tool] ?? ADD.npm} ${spec} in that folder`);
 /** What pnpm and Yarn 1 want before they add to a workspace's root: without it both refuse. Later Yarns have no such flag. */
-const topFlag = (dir, tool) => (tool === 'pnpm' ? ' -w' : tool === 'yarn' && !there(join(dir, '.yarnrc.yml')) && !/^yarn@(?:[2-9]|\d\d)/.test(String(readJson(join(dir, 'package.json'))?.packageManager)) ? ' -W' : '');
+export const topFlag = (dir, tool) => (tool === 'pnpm' ? ' -w' : tool === 'yarn' && !there(join(dir, '.yarnrc.yml')) && !/^yarn@(?:[2-9]|\d\d)/.test(String(readJson(join(dir, 'package.json'))?.packageManager)) ? ' -W' : '');
 /** Where a package is, for a line of the card: nothing for the project's own folder. */
 const whereOf = (d) => { const [first, ...rest] = d.at ?? []; return !first ? '' : ` in ${PLAIN_PATH.test(first) ? first : 'a folder inside'}${rest.length ? ` and ${rest.length} more folder${rest.length > 1 ? 's' : ''}` : ''}`; };
 /** A range that gets a package from somewhere other than a registry: a folder, a URL, a git repo. */
-const elsewhere = (range) => /^workspace:|[:/\\]/.test(String(range).replace(/^(?:npm|catalog):.*/, ''));
+export const elsewhere = (range) => /^workspace:|[:/\\]/.test(String(range).replace(/^(?:npm|catalog):.*/, ''));
 
-export async function sessionCard(input, opts = {}) {
-  const dir = input?.cwd || process.cwd();
-  // Earlier sessions' counts leave now, alongside the card's own checks (A2); this card's are counted for the next one.
-  const flushed = flushCounts({ stateDir: opts.stateDir, fetch: opts.fetch || fetch, url: opts.url, ms: 1500, env: opts.env });
-  const t0 = Date.now();
-  refused.clear();
-  const ws = workspaceOf(dir);
-  const { read: folders, left: unread, sure } = appFolders(dir, ws, opts.folders);
-  if (!existsSync(join(dir, 'package.json')) && !folders.length) { await flushed; return null; }
-  // Every network step fits inside the SessionStart hook's 15 s limit, with room to print: each request gets at most
-  // what's left of this budget, and whatever didn't answer in it is reported as unchecked.
-  const deadline = t0 + (opts.budgetMs || 12000);
-  const left = (ms) => Math.max(1, Math.min(ms, deadline - Date.now()));
-  const root = readManifest(dir), { appName } = root;
+/** One list of direct dependencies for the project and the app folders inside it (session card, check of the finished app). */
+export function oneList(dir, folders) {
+  const root = readManifest(dir);
   // One list for the whole project: the same package at the same version in several folders is one question, its folders kept in `at`.
   const list = [...root.list], deps = { ...root.deps };
   const same = new Map(list.map((d) => [`${d.name}@${d.version ?? ''}`, d]));
@@ -1048,6 +1054,23 @@ export async function sessionCard(input, opts = {}) {
       if (had) { if (d.private) had.private = true; if (had.at) had.at.push(x.at); } else { const y = { ...d, at: [x.at] }; same.set(k, y); list.push(y); }
     }
   }
+  return { root, list, deps };
+}
+
+export async function sessionCard(input, opts = {}) {
+  const dir = input?.cwd || process.cwd();
+  // Earlier sessions' counts leave now, alongside the card's own checks (A2); this card's are counted for the next one.
+  const flushed = flushCounts({ stateDir: opts.stateDir, fetch: opts.fetch || fetch, url: opts.url, ms: 1500, env: opts.env });
+  const t0 = Date.now();
+  refused.clear();
+  const ws = workspaceOf(dir);
+  const { read: folders, left: unread, sure } = appFolders(dir, ws, opts.folders);
+  if (!existsSync(join(dir, 'package.json')) && !folders.length) { await flushed; return null; }
+  // Every network step fits inside the SessionStart hook's 15 s limit, with room to print: each request gets at most
+  // what's left of this budget, and whatever didn't answer in it is reported as unchecked.
+  const deadline = t0 + (opts.budgetMs || 12000);
+  const left = (ms) => Math.max(1, Math.min(ms, deadline - Date.now()));
+  const { root, list, deps } = oneList(dir, folders), { appName } = root;
   const lockfile = root.lockfile ?? folders.find((x) => x.lockfile)?.lockfile, tooBig = root.tooBig || folders.some((x) => x.tooBig);
   // The local record (history.mjs) reads git on this machine while the network checks run; it sends nothing.
   const st0 = readState(opts.stateDir);
@@ -1359,8 +1382,8 @@ export const stateDirOf = (dir) => dir || process.env.KLERONIC_HOME || join(home
 const SOURCES = ['github', 'revenuecat', 'posthog', 'polar', 'paddle', 'stripe', 'supabase', 'vercel', 'cloudflare'];
 /** Proactive moments the builder can mute (`kleronic moments mute <type>`), each with what it silences on this machine.
  *  The guard's blocks are never mutable, and quiet mode never silences them either. */
-export const MOMENTS = ['guard_line', 'advise', 'earned_ask', 'credits', 'record'];
-export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'the record beside a request that makes a stack choice', earned_ask: 'connect asks at the end of answers', credits: 'startup credit lines for your stack', record: 'agent and release lines from local git' };
+export const MOMENTS = ['guard_line', 'advise', 'earned_ask', 'credits', 'record', 'finish'];
+export const MOMENT_WHAT = { guard_line: 'field line after a stack-choice install', advise: 'the record beside a request that makes a stack choice', earned_ask: 'connect asks at the end of answers', credits: 'startup credit lines for your stack', record: 'agent and release lines from local git', finish: 'the check of the whole app before your agent says it is done' };
 /** What the plugin did on this machine, as counts of these events only (A2). They leave as totals, never with a name,
  *  path, version or time finer than the day the server receives them, through kleronic-mcp's POST /count into
  *  ops.service_daily (migration 0042). Ratings are counted there already (kleronic_rate). */

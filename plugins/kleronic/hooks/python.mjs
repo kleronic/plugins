@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { parseSpec, pinned, pyName } from './pep440.mjs';
 import { shellSets } from './registry-of.mjs';
-import { CONFIG_MAX, readPlain, up } from './safe.mjs';
+import { CONFIG_MAX, inProject, readPlain, up } from './safe.mjs';
 import { readToml } from './toml.mjs';
 
 const words = (s) => new Set(s.trim().split(/\s+/));
@@ -177,7 +177,8 @@ export function tomlReqs(text, { project = false } = {}) {
 const FILES_MAX = 20;
 const DEPTH_MAX = 8;
 /** What a requirements file holds, with the files it includes: { reqs, limits, urls, unread }. `text`: what the file will hold, when
- *  that is known and isn't on the disk yet. Each file is read once, so one that includes itself ends there. */
+ *  that is known and isn't on the disk yet. Each file is read once, so one that includes itself ends there. `got.top`: a folder no
+ *  include may lead out of, for a caller nobody asked to install anything: a line of any other file isn't a package name. */
 export function readReqs(file, text, got = { reqs: [], limits: [], urls: [], unread: [], seen: new Set() }, depth = 0, limit = false) {
   const name = file.replace(/^.*[\\/]/, '');
   if (got.seen.has(real(file))) return got;
@@ -189,13 +190,14 @@ export function readReqs(file, text, got = { reqs: [], limits: [], urls: [], unr
   if (body === null || body.includes('\0') || body.includes('\uFFFD')) { got.unread.push(name); return got; }
   if (isToml(file)) { const list = tomlReqs(body, { project: true }); if (list) got.reqs.push(...list.map((t) => ({ t, file: name }))); else got.unread.push(name); return got; }
   for (const raw of body.replace(/^\uFEFF/, '').replace(/\\\r?\n/g, '').split(/\r?\n/)) {
-    const line = raw.replace(/(?:^|\s)#.*$/, '').trim();
+    // One space for any run of them: what reads a line below goes back over a long run once for each space in it.
+    const line = raw.replace(/\s+/g, ' ').replace(/(?:^|\s)#.*$/, '').trim();
     if (!line) continue;
     const o = /^(--?[A-Za-z][\w-]*)(?:\s*=\s*|\s+|$)(.*)$/.exec(line.replace(/^(-[rcief])(?=[^\s=])/, '$1 '));
     if (!line.startsWith('-')) { (limit ? got.limits : got.reqs).push({ t: line.replace(/\s+--?[a-z][\s\S]*$/i, ''), file: name }); continue; }
     const v = (o?.[2] ?? '').trim().replace(/^(['"])(.*)\1$/, '$2');
     if (/^(?:-r|--requirement|-c|--constraint)$/.test(o?.[1])) {
-      if (/^\w+:\/\//.test(v) || /\$\{/.test(v)) got.unread.push(v); else readReqs(resolve(dirname(file), v), undefined, got, depth + 1, limit || /^(?:-c|--constraint)$/.test(o[1]));
+      if (/^\w+:\/\//.test(v) || /\$\{/.test(v)) got.unread.push(v); else if (got.top && !inProject(resolve(dirname(file), v), got.top)) got.unread.push('a file outside the project'); else readReqs(resolve(dirname(file), v), undefined, got, depth + 1, limit || /^(?:-c|--constraint)$/.test(o[1]));
     } else if (/^(?:-i|--index-url|--extra-index-url|--pypi-url)$/.test(o?.[1])) got.urls.push(indexSays(v));
     else if (/^(?:-f|--find-links|--no-index)$/.test(o?.[1])) got.urls.push('private');
     else if (!/^(?:-e|--(?:editable|pre|trusted-host|prefer-binary|no-binary|only-binary|require-hashes|use-feature))$/.test(o?.[1])) got.unread.push(line.slice(0, 40));

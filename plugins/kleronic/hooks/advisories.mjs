@@ -201,6 +201,12 @@ export async function osvAll(f, name, ms, ecosystem = 'npm') {
   return null;
 }
 
+/** For a version with only lesser advisories: the version of the same major no advisory covers, or none. Before 1.0 the second number
+ *  is what a package breaks things with (npm's own ^ stops there), so it stays too. */
+export const lesserFix = (version, fix) => (fix.kind === 'fix' && fix.clear && fix.tier === 'same' && fix.version !== version && sameStep(version, fix.version) ? fix : { kind: 'none' });
+const step = (v) => /^v?(?:0!)?(0\.\d+|[1-9]\d*)/.exec(String(v))?.[1];
+export const sameStep = (a, b) => step(a) === step(b);
+
 /** Looks up the full advisory list and npm's versions (reusing `meta` when it holds them), then `safeFix`. Either
  *  lookup failing is { kind: 'unknown', why }: a fix is never guessed. `seen` (advisories already read) are added. */
 export async function findFix(name, version, { fetch: f = fetch, ms = 2500, meta, seen = [] } = {}) {
@@ -303,15 +309,47 @@ export function sayNotice(text, n = 140) {
     .filter((x) => x.split(' ').length > 2 && /\p{L}{3}/u.test(x) && !ORDERS.test(x)).join(' ');
   return /^[\p{Script=Latin}\p{N}\s.,:'’!?@/()&+-]+$/u.test(kept) ? sayText(kept, n) : '';
 }
+/** Whether no version at all can satisfy both ranges: told from the ranges alone, so it needs no list of versions. false when they
+ *  can meet, or when either can't be read (a tag, a URL). */
+export function disjoint(a, b) {
+  const x = parseRange(a), y = parseRange(b);
+  if (!x || !y) return false;
+  const empty = (set) => {
+    let lo = null, hi = null, loIn = true, hiIn = true;
+    for (const [op, c] of set) {
+      if (op === '=' || op[0] === '>') { const d = lo ? cmpParsed(c, lo) : 1, inn = op !== '>'; if (d > 0) { lo = c; loIn = inn; } else if (d === 0) loIn &&= inn; }
+      if (op === '=' || op[0] === '<') { const d = hi ? cmpParsed(c, hi) : -1, inn = op !== '<'; if (d < 0) { hi = c; hiIn = inn; } else if (d === 0) hiIn &&= inn; }
+    }
+    if (!lo || !hi) return false;
+    const d = cmpParsed(lo, hi);
+    return d > 0 || (d === 0 && !(loIn && hiIn));
+  };
+  return x.every((p) => y.every((q) => empty([...p, ...q])));
+}
+/** A verdict already settled. With `lesser`, one that is only clear of High and Critical counts once its better version is known. */
+export function settled(verdicts, key, version, name, lesser) {
+  const k = verdicts?.get(key, version);
+  if (k !== null || !lesser) return k;
+  const l = verdicts.lesser?.(key, version);
+  return l === undefined ? null : l.fix ? { ...l, name, version } : undefined;
+}
+/** Keeps a verdict, and what it means to this caller: a lesser advisory is clean to all but the check of the finished app. */
+export function keep(verdicts, key, version, d, lesser) {
+  if (d?.kind === 'unchecked') return d;
+  if (d?.kind !== 'lesser') { verdicts?.set(key, version, d); return d; }
+  if (verdicts?.setLesser) verdicts.setLesser(key, version, d); else verdicts?.set(key, version, null);
+  return lesser ? d : null;
+}
+
 /** What npm says about one add: { version } to check, or { done: result } when that settles it. A tag (`@next`) or a range
  *  (`@1`, `@^1.2`) is read at the version npm would install: the small latest-version document when `latest` satisfies the
  *  range (npm's own rule), else the full version list. A range this can't resolve is unchecked, never guessed. */
-async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established, deprecated }) {
+async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established, deprecated, lesser }) {
   const name = spec.name;
   const given = exactVersion(spec.version) ?? undefined;
   const spelled = !!spec.version && !given;
   // null is a clean verdict, so only undefined (no verdict) goes on to the typo entry.
-  let known = verdicts?.get(name, given);
+  let known = settled(verdicts, name, given, name, lesser);
   if (known === undefined) known = verdicts?.get(name, '*');
   if (known !== undefined) return { done: known };
   const cached = cache?.get(name);
@@ -357,14 +395,14 @@ async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established,
   // npm's own mark on the version this installs, or on its latest version when that is all npm was asked for.
   const mark = meta.body?.versions ? meta.body.versions[version]?.deprecated : meta.body?.deprecated;
   if (mark) deprecated?.(name, mark);
-  if (!given) { const k = verdicts?.get(name, version); if (k !== undefined) return { done: k }; }
+  if (!given) { const k = settled(verdicts, name, version, name, lesser); if (k !== undefined) return { done: k }; }
   return { version };
 }
 
 /** The verdict for one version OSV matched advisories to (`ids`): clean when none is High or Critical, else the block with
  *  its safe version. Severities and the fix come from the package's full advisory list, read alongside npm's version list
  *  (`frugal`: the version list, which can run to megabytes, only once something High is confirmed). */
-async function judge(name, version, ids, { f, t, frugal }) {
+async function judge(name, version, ids, { f, t, frugal, lesser }) {
   // A MAL- id is malware from OSV's match alone, details or not.
   const malId = ids.find((id) => id.startsWith('MAL-'));
   if (malId) return { kind: 'malware', name, id: /^MAL-[\w.-]{1,60}$/.test(malId) ? malId : 'MAL, no readable ID' };
@@ -382,8 +420,15 @@ async function judge(name, version, ids, { f, t, frugal }) {
     if (missing.length > 10) return { kind: 'unchecked', name, why: 'unreadable' };
     const got = await pool(missing, 6, (id) => getJson(f, `${OSV}/vulns/${encodeURIComponent(id)}`, {}, t()).then((v) => (v.body && typeof v.body === 'object' && String(v.body.id) === id ? v.body : null), () => null));
     if (got.some((v) => !v)) return { kind: 'unchecked', name, why: 'unreadable' };
-    const { high } = classify(ids.map((id) => [...matched, ...got].find((v) => String(v.id) === id)));
-    if (!high.length) return null;
+    const here = ids.map((id) => [...matched, ...got].find((v) => String(v.id) === id)), { high } = classify(here);
+    if (!high.length) {
+      const live = here.filter((v) => !v.withdrawn);
+      if (!live.length) return null;
+      const r = { kind: 'lesser', name, version, id: sayId((Array.isArray(live[0].aliases) ? live[0].aliases : []).find((x) => /^CVE-[\w.-]{1,60}$/.test(String(x))) || live[0].id) };
+      if (!lesser) return r;
+      const versions = await (early ?? versionList());
+      return all && versions ? { ...r, fix: lesserFix(version, safeFix(name, version, [...all, ...got], versions)) } : { kind: 'unchecked', name, why: 'npm' };
+    }
     // Blocked: what to run instead is checked against every advisory the package has, not just the ones that matched.
     const versions = await (early ?? versionList());
     const fix = !all ? { kind: 'unknown', why: "OSV didn't answer" } : !versions ? { kind: 'unknown', why: "npm didn't answer" }
@@ -402,12 +447,13 @@ async function judge(name, version, ids, { f, t, frugal }) {
  *                                                  this installs), 'osv' (unreachable), 'unreadable', 'limit'
  *  `notPublic(name)` decides about a name npm doesn't show: 'skip' (the person's own: null, nothing more is asked), 'ask', or
  *  anything else for a typo. `established(name)`: a package that may be suggested whatever its downloads. `verdicts` answers a name@version already settled with no request, and is given new ones.
+ *  `lesser`: a version with only Low or Moderate advisories gets { kind: 'lesser', name, version, id, fix } instead of null.
  *  `deprecated(name, notice)` is told of each one npm marks deprecated (never a reason to block).
  *  Each request gets `ms` (`osvMs` for the batch), cut to what's left before `deadline`. `maxDetails` caps how many matched
  *  packages have their details read; `lanes` how many requests run at once. */
-export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cache, verdicts, notPublic, established, deprecated, deadline, maxDetails = Infinity, lanes = 16, frugal = false } = {}) {
+export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cache, verdicts, notPublic, established, deprecated, deadline, maxDetails = Infinity, lanes = 16, frugal = false, lesser = false } = {}) {
   const left = (n) => (deadline ? Math.max(1, Math.min(n, deadline - Date.now())) : n);
-  const o = { f, t: () => left(ms), cache, verdicts, notPublic, established, deprecated, frugal };
+  const o = { f, t: () => left(ms), cache, verdicts, notPublic, established, deprecated, frugal, lesser };
   const keys = specs.map((s) => `${s.name}@${s.version ?? ''}`);
   const uniq = [...new Set(keys)].map((k) => specs[keys.indexOf(k)]);
   const res = await pool(uniq, lanes, (s) => resolveAdd(s, o).catch(() => ({ done: { kind: 'unchecked', name: s.name, why: 'npm' } })));
@@ -432,8 +478,7 @@ export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cach
     await pool(matched, frugal ? 2 : 6, async (x, i) => {
       if (i >= maxDetails && !x.ids.some((id) => id.startsWith('MAL-'))) { x.r.done = { kind: 'unchecked', name: x.name, why: 'limit' }; return; }
       const d = await judge(x.name, x.r.version, x.ids, o).catch(() => ({ kind: 'unchecked', name: x.name, why: 'unreadable' }));
-      x.r.done = d;
-      if (d?.kind !== 'unchecked') verdicts?.set(x.name, x.r.version, d);
+      x.r.done = keep(verdicts, x.name, x.r.version, d, lesser);
     });
   }
   const by = new Map(uniq.map((s, i) => [`${s.name}@${s.version ?? ''}`, res[i].done]));

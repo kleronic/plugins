@@ -1,7 +1,7 @@
 // The package check for Python: what PyPI says a requirement installs, OSV's advisories for that version, and the version to use
 // instead. The same rules as npm's (advisories.mjs), with Python's names, versions and advisory records. Only public names and
 // versions leave, to PyPI and OSV; the caller has already kept back every name that may be private.
-import { clearest, editDistance, getJson, osvAll, OSV, pool, sayId } from './advisories.mjs';
+import { clearest, editDistance, getJson, keep, lesserFix, osvAll, OSV, pool, sayId, settled } from './advisories.mjs';
 import { allows, cmpPy, isPre, parsePy, parseSpec, pickPy, pinned, pyName } from './pep440.mjs';
 import { knownPy } from './pypi-names.mjs';
 
@@ -121,11 +121,11 @@ export function suggestPy(name) {
 }
 
 /** What PyPI says about one requirement: { version } to check, or { done } when that settles it. */
-async function resolvePy(s, { f, t, verdicts }) {
+async function resolvePy(s, { f, t, verdicts, lesser }) {
   const { name } = s, key = pyKey(name), pin = pinned(s.spec);
   const back = (k) => ({ done: k && { ...k, name } });
   // null is a clean verdict; undefined is none yet.
-  let known = pin ? verdicts?.get(key, pin) : undefined;
+  let known = pin ? settled(verdicts, key, pin, name, lesser) : undefined;
   if (known === undefined) known = verdicts?.get(key, '*');
   if (known !== undefined) return back(known);
   const missing = () => { const suggestion = suggestPy(name), r = { kind: 'missing', name, ...(suggestion ? { suggestion } : {}) }; verdicts?.set(key, '*', r); return { done: r }; };
@@ -142,12 +142,12 @@ async function resolvePy(s, { f, t, verdicts }) {
   if (!list) return { done: { kind: 'unchecked', name, why: 'unreadable' } };
   const version = pickPy(s.spec, list, { pre: s.pre });
   if (!version) return { done: { kind: 'unchecked', name, why: 'version' } };
-  const k = verdicts?.get(key, version);
+  const k = settled(verdicts, key, version, name, lesser);
   return k === undefined ? { version, doc: doc.body } : back(k);
 }
 
 /** The verdict for one version OSV matched: null when nothing High or Critical is in it. */
-async function judgePy(s, version, ids, doc, { f, t }) {
+async function judgePy(s, version, ids, doc, { f, t, lesser }) {
   const { name } = s, mal = ids.find((id) => id.startsWith('MAL-'));
   if (mal) return { kind: 'malware', name, id: /^MAL-[\w.-]{1,60}$/.test(mal) ? mal : 'MAL, no readable ID' };
   const [all, page] = await Promise.all([osvAll(f, name, t(), 'PyPI').catch(() => null), doc ?? project(f, name, t()).then((r) => r.body ?? null, () => null)]);
@@ -158,16 +158,22 @@ async function judgePy(s, version, ids, doc, { f, t }) {
   const here = rated([...(all ?? []), ...got]).filter((x) => ids.includes(String(x.v.id)));
   const high = here.filter((x) => /^(?:HIGH|CRITICAL)$/.test(x.sev ?? '')).sort((a, b) => Number(b.sev === 'CRITICAL') - Number(a.sev === 'CRITICAL'))[0];
   // Nobody has said how bad it is: that is asked about, never passed as clear.
-  if (!high) return here.some((x) => x.sev === null) ? { kind: 'unchecked', name, why: 'unrated', id: sayId(here.find((x) => x.sev === null).v.id) } : null;
+  if (!high && here.some((x) => x.sev === null)) return { kind: 'unchecked', name, why: 'unrated', id: sayId(here.find((x) => x.sev === null).v.id) };
+  if (!high && !here.length) return null;
   const versions = installable(page, s.python);
+  if (!high) {
+    const r = { kind: 'lesser', name, version, id: sayId(idsOf(here[0].v).find((x) => /^CVE-[\w.-]{1,60}$/.test(x)) ?? here[0].v.id) };
+    if (!lesser) return r;
+    return all && versions ? { ...r, fix: lesserFix(version, safeFixPy(name, version, [...all, ...got], versions)) } : { kind: 'unchecked', name, why: 'npm' };
+  }
   const fix = !all ? { kind: 'unknown', why: "OSV didn't answer" } : !versions ? { kind: 'unknown', why: "PyPI didn't answer" } : safeFixPy(name, version, [...all, ...got], versions);
   return { kind: 'cve', name, version, id: sayId(idsOf(high.v).find((x) => /^CVE-[\w.-]{1,60}$/.test(x)) ?? high.v.id), sev: high.sev, fix };
 }
 
 /** Checks Python requirements together, as checkAll does npm's: one result for each, in order, in the same shapes. `why` of an
  *  unchecked one is 'npm' when PyPI didn't answer (the word the guard's reader knows), 'osv', 'version', 'unreadable' or 'unrated'. */
-export async function checkPy(specs, { fetch: f = fetch, ms = 2500, osvMs, verdicts, deadline, lanes = 16, maxDetails = Infinity } = {}) {
-  const left = (n) => (deadline ? Math.max(1, Math.min(n, deadline - Date.now())) : n), o = { f, t: () => left(ms), verdicts };
+export async function checkPy(specs, { fetch: f = fetch, ms = 2500, osvMs, verdicts, deadline, lanes = 16, maxDetails = Infinity, lesser = false } = {}) {
+  const left = (n) => (deadline ? Math.max(1, Math.min(n, deadline - Date.now())) : n), o = { f, t: () => left(ms), verdicts, lesser };
   const keyOf = (s) => JSON.stringify([s.name, s.spec, !!s.pre, s.python ?? '']);
   const uniq = [...new Map(specs.map((s) => [keyOf(s), s])).values()];
   const res = await pool(uniq, lanes, (s) => resolvePy(s, o).catch(() => ({ done: { kind: 'unchecked', name: s.name, why: 'npm' } })));
@@ -181,8 +187,7 @@ export async function checkPy(specs, { fetch: f = fetch, ms = 2500, osvMs, verdi
       const ids = e && typeof e === 'object' && (e.vulns === undefined || Array.isArray(e.vulns)) && !e.next_page_token ? [...new Set((e.vulns || []).map((v) => String(v?.id ?? '')))] : null;
       const d = !list ? { kind: 'unchecked', name: s.name, why: 'osv' } : !ids || ids.some((id) => !id) ? { kind: 'unchecked', name: s.name, why: 'unreadable' }
         : !ids.length ? null : !ids.some((id) => id.startsWith('MAL-')) && ++details > maxDetails ? { kind: 'unchecked', name: s.name, why: 'limit' } : await judgePy(s, r.version, ids, r.doc, o).catch(() => ({ kind: 'unchecked', name: s.name, why: 'unreadable' }));
-      r.done = d;
-      if (d?.kind !== 'unchecked') verdicts?.set(pyKey(s.name), r.version, d);
+      r.done = keep(verdicts, pyKey(s.name), r.version, d, lesser);
     });
   }
   const by = new Map(uniq.map((s, i) => [keyOf(s), res[i].done]));

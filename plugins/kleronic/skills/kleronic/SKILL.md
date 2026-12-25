@@ -24,6 +24,8 @@ Not for bug fixes, copy, styling, parts of the app (a login button), utilities, 
 
 Adding or upgrading a package needs no call: the guard checks npm, pnpm, yarn and bun installs, `pip install`, `uv add`, `uv pip install`, `uvx`, `uv tool run`, `uv tool install`, `pipx install`, `pipx run` and `pipx inject`, and edits to package.json, requirements files and pyproject.toml by itself. It doesn't check Poetry, `uv sync`, `uv tool upgrade`, `pipx upgrade` or `pip install .`: say so if it matters. Call `kleronic_check_packages` only when the builder asks about a package, or the guard said it couldn't check one. Write package names and versions out in the command: a name in a variable can't be checked.
 
+In Claude Code it also reads the finished package lists once, when you are about to say you're done and a list changed: flawed or missing packages, ones the source imports or a start line runs that no list has, and npm packages that can't be installed together. Fix what it names, unless the builder pinned it or said no; it names only what this session brought in, says each thing once, and says nothing when an answer didn't come, so its silence isn't an all clear.
+
 In Codex the guard runs once the builder has trusted the plugin's hooks. It blocks there too but can't stop to ask: when it says something wasn't checked, the command has gone ahead, so tell the builder and check it with `kleronic_check_packages`.
 
 ## Showing the answer

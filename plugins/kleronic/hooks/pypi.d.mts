@@ -10,4 +10,4 @@ export function affectsPy(vuln: any, name: string, version: string): boolean | n
 export function safeFixPy(name: string, version: string, vulns: any[], versions: string[]): Fix;
 export function fixWhyPy(version: string, fix: { tier: string; clear?: boolean }): string;
 export function suggestPy(name: string): string | undefined;
-export function checkPy(specs: { name: string; spec: PySpec; pre?: boolean; python?: string }[], opts?: { fetch?: FetchLike; ms?: number; osvMs?: number; verdicts?: any; deadline?: number; lanes?: number; maxDetails?: number }): Promise<PyResult[]>;
+export function checkPy(specs: { name: string; spec: PySpec; pre?: boolean; python?: string }[], opts?: { fetch?: FetchLike; ms?: number; osvMs?: number; verdicts?: any; deadline?: number; lanes?: number; maxDetails?: number; lesser?: boolean }): Promise<PyResult[]>;

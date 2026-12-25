@@ -31,8 +31,8 @@ export function pyFromCommand(r, { dir, cwd, unsure, visited, at }) {
     dirs: [...new Set([dir ?? cwd, ...(unsure ? visited : [])])], loose: dir === null || !!(r.foreign || r.alien || r.changes || r.seen) };
 }
 
-/** What an edit adds to a requirements file or a pyproject.toml. */
-export function pyFromEdit({ file, before, after }) {
+/** What an edit adds to a requirements file or a pyproject.toml. `top`: see readReqs. */
+export function pyFromEdit({ file, before, after, top }) {
   const g = { edit: true, specs: [], files: [], limits: [], urls: [], remote: [], unread: [], vars: {}, dirs: [dirname(file)], name: basename(file) };
   const key = (t) => { const r = parseReq(t); return r?.name ? JSON.stringify([r.name, r.spec]) : t; };
   if (/\.toml$/i.test(file)) {
@@ -41,7 +41,7 @@ export function pyFromEdit({ file, before, after }) {
     const had = new Set(was.map(key));
     return { ...g, reqs: now.filter((t) => !had.has(key(t))).map((t) => ({ t, file: g.name })), urls: [says.says], skip: says.elsewhere };
   }
-  const was = readReqs(file, before), now = readReqs(file, after), had = new Set(was.reqs.map((x) => key(x.t)));
+  const none = () => ({ reqs: [], limits: [], urls: [], unread: [], seen: new Set(), top }), was = readReqs(file, before, none()), now = readReqs(file, after, none()), had = new Set(was.reqs.map((x) => key(x.t)));
   return { ...g, reqs: now.reqs.filter((x) => !had.has(key(x.t))), caps: now.limits, urls: now.urls, unread: now.unread.filter((x) => !was.unread.includes(x)) };
 }
 
