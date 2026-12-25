@@ -1,16 +1,47 @@
-# kleronic/plugins
+# Kleronic
 
-The Kleronic plugin for Claude Code, Codex, Cursor and VS Code, and the Gemini CLI extension. Built from kleronic/kleronic `apps/plugin` by `node scripts/plugin/marketplace-tree.mjs`; don't edit here.
+**Your coding agent installs packages you've never heard of. This checks them before they land, and reads the finished app before your agent says "done".**
 
-Claude Code, you in a session (terminal, desktop app, VS Code, JetBrains): `/plugin marketplace add kleronic/plugins`, then `/plugin install kleronic@kleronic`. Your agent, from its shell (works when `claude` isn't on PATH): `curl -fsSL https://raw.githubusercontent.com/kleronic/plugins/main/plugins/kleronic/hooks/install.mjs -o kleronic-install.mjs && node kleronic-install.mjs`. Every other client: https://mcp.kleronic.com/install
+Free. Read-only: it never writes to your accounts or repos.
 
-Needs Node 18 or newer on your PATH: the install guard and session card are Node scripts.
+## Install
 
-It is read-only: it never writes to your accounts or repos.
+In Claude Code:
 
-## What the guard does
+```
+/plugin marketplace add kleronic/plugins
+/plugin install kleronic@kleronic
+```
 
-Before your agent runs an install (npm, pnpm, yarn, bun, npx and the like, and `pip install`, `uv add`, `uv pip install`, `uvx`, `uv tool run`, `uv tool install` and pipx's `install`, `run` and `inject` for Python, written for bash, cmd or PowerShell) or edits a `package.json`, a requirements file or a `pyproject.toml`, the guard checks the packages it adds against npm or PyPI, and OSV. With a private registry, packages Kleronic doesn't know aren't checked: a name is looked up only when npm says this install asks the public registry, or it is one of the exact names known to be public (see [What it sends](#what-it-sends)).
+Codex, Cursor, VS Code, Gemini CLI, ChatGPT, or let your agent do it: **[mcp.kleronic.com/install](https://mcp.kleronic.com/install)**. Needs Node 18 or newer.
+
+## It stops the bad ones at the door
+
+<img src="assets/blocked.jpg" alt="npm install react-native-async-storge. Blocked: it does not exist on npm, likely a typo. Run npm install @react-native-async-storage/async-storage. Made-up names are how malware gets in; nothing was installed." width="750">
+
+Made-up names, malware, and versions with a known High or Critical hole, on npm and PyPI. Your agent gets the right command to run instead, and you get on with your day. Nothing wrong means nothing said.
+
+## It doesn't take "done" for an answer
+
+<img src="assets/done.jpg" alt="Agent: Done. Your PDF API is ready to run. Not yet: uvicorn is what starts the app in Procfile, but no requirements list has it. Add uvicorn." width="750">
+
+When a turn changes your packages, Kleronic reads the finished lists once: what's missing, what's still flawed, what npm will refuse to install together. Your agent fixes it before it hands over. Claude Code only for now.
+
+## And two things it knows
+
+- **What agents really pick.** When yours is choosing a database, login or payments, it sees what public repos on your framework added, with the number of repos beside it. Never a paid placement.
+- **The startup credits you can actually get.** Google advertises $350,000. With no investor it's $2,000. It tells you which number is yours.
+
+## Why it's free
+
+The companies that make developer tools are meant to pay, for counts of what agents choose, added up over thousands of public repos. Nothing you connect is in them unless you turn that on, and no recommendation is for sale.
+
+## The small print, all of it
+
+<details>
+<summary><b>What the guard checks, and what it can't</b></summary>
+
+Before your agent runs an install (npm, pnpm, yarn, bun, npx and the like, and `pip install`, `uv add`, `uv pip install`, `uvx`, `uv tool run`, `uv tool install` and pipx's `install`, `run` and `inject` for Python, written for bash, cmd or PowerShell) or edits a `package.json`, a requirements file or a `pyproject.toml`, the guard checks the packages it adds against npm or PyPI, and OSV. With a private registry, packages Kleronic doesn't know aren't checked: a name is looked up only when npm says this install asks the public registry, or it is one of the exact names known to be public (see "Everything it sends", below).
 
 | | Claude Code | Codex |
 | --- | --- | --- |
@@ -23,7 +54,10 @@ Before your agent runs an install (npm, pnpm, yarn, bun, npx and the like, and `
 
 It doesn't see inside a script file, `make`, `npm run`, a container or a remote machine, and it doesn't cover cargo or other languages. For Python it doesn't check Poetry (its commands or its own tables in `pyproject.toml`), `uv sync`, `uv tool upgrade`, `pipx upgrade`, Conda, or what a project's own folder brings in (`pip install .`), and the session card doesn't read Python projects yet. A `package.json` changed some other way is checked at the next plain `npm install` in its folder, if the project has a lockfile: the packages the lockfile doesn't have, or has at a version outside the range asked for. That check doesn't read the other packages of a workspace. Gemini CLI and other MCP clients have no guard: there your agent asks Kleronic to check packages.
 
-## The check before "done" (Claude Code)
+</details>
+
+<details>
+<summary><b>The check before "done"</b></summary>
 
 The guard sees packages one at a time. When your agent is about to say it is done, and a `package.json`, requirements file or `pyproject.toml` changed, Kleronic reads the finished lists once and hands the agent a short list of what to fix:
 
@@ -33,7 +67,10 @@ The guard sees packages one at a time. When your agent is about to say it is don
 
 Each thing is said once a session, a turn that changed no list costs no request, and nothing about your source leaves your machine. It says nothing when all is well, and nothing when a registry didn't answer. It doesn't read packages your dependencies bring in, or tell whether Python packages fit each other. `kleronic moments mute finish` turns it off.
 
-## What it sends
+</details>
+
+<details>
+<summary><b>Everything it sends, and private registries</b></summary>
 
 This is all of it (`kleronic sends` prints the same list):
 
@@ -49,6 +86,15 @@ This is all of it (`kleronic sends` prints the same list):
 
 With a private registry, packages Kleronic doesn't know aren't checked, for malware or anything else: their names stay on your machine, and nothing is said. When which registry a name comes from can't be told, it isn't sent either, and you are asked each time, until the package is in your package.json. That is so when pnpm's or yarn's own files or variables name another registry or can't be read, or the project has a pnpm hook file (.pnpmfile.cjs), which can change the registry in code (the guard never starts pnpm, yarn or bun, since that could run code a project brings); when npm gives no answer in 1.5 seconds; after a step in the same command that changes the registry, logs in or can't be read; and under sudo or another Node version. For Python, one index other than PyPI in any of those settings means no name is sent and nothing is said; a setting that can't be read means no name is sent and you are asked. Poetry, uv sync, uv tool upgrade, pipx upgrade and a project's own folder (`pip install .`) aren't checked. A private package that nothing marks as private (hosted on npm itself, with no scope mapping) has its name sent to npm, which already holds it, to learn that it is private; it goes no further. And as with any web request, whoever receives one sees the IP address it came from.
 
-## Commands
+</details>
+
+<details>
+<summary><b>Commands, and how to remove it</b></summary>
 
 `kleronic status` shows what's on; `kleronic quiet on` leaves only the guard; `kleronic delete` removes everything Kleronic holds for you; `/plugin uninstall kleronic@kleronic` in a session removes the plugin.
+
+</details>
+
+Something wrong? [Open an issue](https://github.com/kleronic/plugins/issues).
+
+<sub>Built from Kleronic's own repo by a script, so changes made here are overwritten.</sub>
