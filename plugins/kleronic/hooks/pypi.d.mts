@@ -8,6 +8,6 @@ export function pyKey(name: string): string;
 export function cvss3(vector: string): number | null;
 export function affectsPy(vuln: any, name: string, version: string): boolean | null;
 export function safeFixPy(name: string, version: string, vulns: any[], versions: string[]): Fix;
-export function fixWhyPy(version: string, fix: { tier: string }): string;
+export function fixWhyPy(version: string, fix: { tier: string; clear?: boolean }): string;
 export function suggestPy(name: string): string | undefined;
-export function checkPy(specs: { name: string; spec: PySpec; pre?: boolean; python?: string }[], opts?: { fetch?: FetchLike; ms?: number; osvMs?: number; verdicts?: any; deadline?: number }): Promise<PyResult[]>;
+export function checkPy(specs: { name: string; spec: PySpec; pre?: boolean; python?: string }[], opts?: { fetch?: FetchLike; ms?: number; osvMs?: number; verdicts?: any; deadline?: number; lanes?: number; maxDetails?: number }): Promise<PyResult[]>;

@@ -14,7 +14,8 @@ export function classify(vulns: any[]): { mal: any[]; high: { id: string; sev: s
 export function parseVer(v: unknown): { major: number; minor: number; patch: number; pre: string[] } | null;
 export function cmpVer(a: string, b: string): number;
 export function affects(vuln: any, name: string, version: string): boolean | null;
-export type Fix = { kind: 'fix'; version: string; tier: 'same' | 'older' | 'major' | 'older-major' } | { kind: 'none' } | { kind: 'unknown'; why: string };
+export type Fix = { kind: 'fix'; version: string; tier: 'same' | 'older' | 'major' | 'older-major'; clear?: boolean } | { kind: 'none' } | { kind: 'unknown'; why: string };
+export function clearest(list: readonly string[], from: string, tier: string, isClear: (v: string) => boolean): string | undefined;
 export function safeFix(name: string, version: string, vulns: any[], versions: Record<string, { deprecated?: unknown }> | null | undefined): Fix;
 export function findFix(name: string, version: string | undefined, opts?: { fetch?: FetchLike; ms?: number; meta?: any; seen?: any[] }): Promise<Fix>;
 export function osvAll(f: FetchLike, name: string, ms: number, ecosystem?: 'npm' | 'PyPI'): Promise<any[] | null>;
@@ -24,7 +25,7 @@ export type Verdict = null | Block;
 export type Checked = Verdict | { kind: 'private'; name: string } | { kind: 'unchecked'; name: string; why: 'npm' | 'version' | 'osv' | 'unreadable' | 'limit' };
 export type CheckOpts = { fetch?: FetchLike; ms?: number; osvMs?: number; cache?: VisibilityCache; verdicts?: VerdictCache; notPublic?: (name: string) => 'skip' | 'ask' | undefined; established?: (name: string) => boolean; deadline?: number; maxDetails?: number; lanes?: number; frugal?: boolean };
 export function checkAll(specs: readonly Spec[], opts?: CheckOpts): Promise<Checked[]>;
-export function fixWhy(version: string, fix: { tier: 'same' | 'older' | 'major' | 'older-major' }): string;
+export function fixWhy(version: string, fix: { tier: 'same' | 'older' | 'major' | 'older-major'; clear?: boolean }): string;
 export function sevName(sev: string): 'High' | 'Critical';
 export const SUGGEST_WEEKLY: number;
 export function isName(n: unknown): n is string;

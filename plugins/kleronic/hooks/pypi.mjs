@@ -1,10 +1,9 @@
 // The package check for Python: what PyPI says a requirement installs, OSV's advisories for that version, and the version to use
 // instead. The same rules as npm's (advisories.mjs), with Python's names, versions and advisory records. Only public names and
 // versions leave, to PyPI and OSV; the caller has already kept back every name that may be private.
-import { editDistance, getJson, osvAll, OSV, pool, sayId } from './advisories.mjs';
-import { allows, cmpPy, isPre, parsePy, parseSpec, pickPy, pinned } from './pep440.mjs';
+import { clearest, editDistance, getJson, osvAll, OSV, pool, sayId } from './advisories.mjs';
+import { allows, cmpPy, isPre, parsePy, parseSpec, pickPy, pinned, pyName } from './pep440.mjs';
 import { knownPy } from './pypi-names.mjs';
-import { pyName } from './python.mjs';
 
 export const PYPI = 'https://pypi.org';
 /** Python's keys in the verdict cache and in the fixes a block named: npm has no name with a colon in it, so the two never meet. */
@@ -86,7 +85,8 @@ function installable(doc, python) {
 const majorOf = (v) => { const p = parsePy(v); return p ? `${p.epoch}!${p.release[0]}` : ''; };
 
 /** The version to use instead, chosen as npm's `safeFix` does: the lowest clear one at or above the asked version in the same major,
- *  then the nearest older one there, then another major. Never a pre-release unless one was asked for. */
+ *  then the nearest older one there, then another major. A little higher when that clears the lesser advisories too. Never a
+ *  pre-release unless one was asked for. */
 export function safeFixPy(name, version, vulns, versions) {
   const all = rated(vulns), bad = all.filter((x) => /^(?:MALWARE|HIGH|CRITICAL)$/.test(x.sev ?? '')), unrated = all.filter((x) => x.sev === null);
   const cands = versions.filter((v) => isPre(version) || !isPre(v)).sort(cmpPy);
@@ -101,14 +101,16 @@ export function safeFixPy(name, version, vulns, versions) {
       if (hits.includes(null)) return { kind: 'unknown', why: 'advisory ranges unreadable' };
       // One whose severity nobody gave may be as bad: passed over, and never the reason to say there is no fix.
       if (unrated.some((x) => affectsPy(x.v, name, v) !== false)) { passed = true; continue; }
-      return { kind: 'fix', version: v, tier };
+      // One more look up the same list for a version no advisory covers at all, as npm's does.
+      const clear = clearest(tiers[tier], v, tier, (c) => all.every((x) => affectsPy(x.v, name, c) === false));
+      return { kind: 'fix', version: clear ?? v, tier, ...(clear ? { clear: true } : {}) };
     }
   }
   return passed ? { kind: 'unknown', why: 'an advisory has no severity' } : { kind: 'none' };
 }
 export const fixWhyPy = (version, fix) => {
   const p = parsePy(version), major = `${p?.release[0] ?? '?'}.x`;
-  return { same: `lowest ${major} with no High or Critical advisory`, older: `nearest safe ${major} (none at or above ${version})`, major: `no safe ${major}; lowest safe version overall`, 'older-major': `no safe ${major} or newer; nearest safe version` }[fix.tier];
+  return { same: `lowest ${major} with no ${fix.clear ? 'known' : 'High or Critical'} advisory`, older: `nearest safe ${major} (none at or above ${version})`, major: `no safe ${major}; lowest safe version overall`, 'older-major': `no safe ${major} or newer; nearest safe version` }[fix.tier];
 };
 
 /** The well-known name a missing one is a likely typo of: from the bundled list only, never from a search. */
@@ -164,20 +166,21 @@ async function judgePy(s, version, ids, doc, { f, t }) {
 
 /** Checks Python requirements together, as checkAll does npm's: one result for each, in order, in the same shapes. `why` of an
  *  unchecked one is 'npm' when PyPI didn't answer (the word the guard's reader knows), 'osv', 'version', 'unreadable' or 'unrated'. */
-export async function checkPy(specs, { fetch: f = fetch, ms = 2500, osvMs, verdicts, deadline } = {}) {
+export async function checkPy(specs, { fetch: f = fetch, ms = 2500, osvMs, verdicts, deadline, lanes = 16, maxDetails = Infinity } = {}) {
   const left = (n) => (deadline ? Math.max(1, Math.min(n, deadline - Date.now())) : n), o = { f, t: () => left(ms), verdicts };
   const keyOf = (s) => JSON.stringify([s.name, s.spec, !!s.pre, s.python ?? '']);
   const uniq = [...new Map(specs.map((s) => [keyOf(s), s])).values()];
-  const res = await pool(uniq, 16, (s) => resolvePy(s, o).catch(() => ({ done: { kind: 'unchecked', name: s.name, why: 'npm' } })));
+  const res = await pool(uniq, lanes, (s) => resolvePy(s, o).catch(() => ({ done: { kind: 'unchecked', name: s.name, why: 'npm' } })));
   const ask = res.map((r, i) => ({ r, s: uniq[i] })).filter((x) => !('done' in x.r));
   if (ask.length) {
     const b = await getJson(f, `${OSV}/querybatch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ queries: ask.map(({ r, s }) => ({ package: { name: s.name, ecosystem: 'PyPI' }, version: r.version })) }) }, left(osvMs ?? ms)).catch(() => null);
     const list = Array.isArray(b?.body?.results) && b.body.results.length === ask.length ? b.body.results : null;
-    await pool(ask, 6, async ({ r, s }, i) => {
+    let details = 0;
+    await pool(ask, Math.min(6, lanes), async ({ r, s }, i) => {
       const e = list?.[i];
       const ids = e && typeof e === 'object' && (e.vulns === undefined || Array.isArray(e.vulns)) && !e.next_page_token ? [...new Set((e.vulns || []).map((v) => String(v?.id ?? '')))] : null;
       const d = !list ? { kind: 'unchecked', name: s.name, why: 'osv' } : !ids || ids.some((id) => !id) ? { kind: 'unchecked', name: s.name, why: 'unreadable' }
-        : !ids.length ? null : await judgePy(s, r.version, ids, r.doc, o).catch(() => ({ kind: 'unchecked', name: s.name, why: 'unreadable' }));
+        : !ids.length ? null : !ids.some((id) => id.startsWith('MAL-')) && ++details > maxDetails ? { kind: 'unchecked', name: s.name, why: 'limit' } : await judgePy(s, r.version, ids, r.doc, o).catch(() => ({ kind: 'unchecked', name: s.name, why: 'unreadable' }));
       r.done = d;
       if (d?.kind !== 'unchecked') verdicts?.set(pyKey(s.name), r.version, d);
     });

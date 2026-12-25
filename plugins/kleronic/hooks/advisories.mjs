@@ -144,19 +144,24 @@ export function affects(vuln, name, version) {
   return unknown ? null : false;
 }
 
+/** From the first safe version up, the first in the same tier that `isClear` says no advisory covers; undefined when there is
+ *  none. Only upward: an older version isn't worth going further back for. */
+export const clearest = (list, from, tier, isClear) => (tier === 'same' || tier === 'major' ? list.slice(list.indexOf(from)).find(isClear) : isClear(from) ? from : undefined);
+
 /** The version to recommend instead of `name@version`: the lowest published version that no High, Critical or malware
  *  advisory in `vulns` (the package's full OSV list) covers, across every range of every advisory. Kept in the requested
  *  major where possible: the lowest safe version at or above the requested one, else the nearest older one in that
  *  major; only then another major (the lowest newer one, else the nearest older one). Never a prerelease unless one
  *  was asked for, never a deprecated version, never a version npm doesn't list.
- *  Returns { kind: 'fix', version, tier } (tier: 'same' | 'older' | 'major' | 'older-major'), { kind: 'none' } when every
+ *  When one a little higher in the same tier carries no advisory of any severity, that one (`clear`).
+ *  Returns { kind: 'fix', version, tier, clear? } (tier: 'same' | 'older' | 'major' | 'older-major'), { kind: 'none' } when every
  *  candidate is covered, or { kind: 'unknown', why } when an advisory's ranges can't be read for some candidate that
  *  would otherwise have been chosen. */
 export function safeFix(name, version, vulns, versions) {
   const req = parseVer(version);
   if (!req) return { kind: 'unknown', why: 'version unreadable' };
   const allowPre = req.pre.length > 0;
-  const bad = vulns.filter(isBad);
+  const bad = vulns.filter(isBad), live = vulns.filter((x) => x && !x.withdrawn);
   const cands = Object.entries(versions || {})
     .filter(([v, m]) => !m?.deprecated && exactVersion(v) && (allowPre || !parseVer(v).pre.length))
     .map(([v]) => v).sort(cmpVer);
@@ -172,7 +177,10 @@ export function safeFix(name, version, vulns, versions) {
       if (hits.includes(true)) continue;
       // A candidate that might be covered stops the search: a later one would skip past an unknown, not a clear.
       if (hits.includes(null)) return { kind: 'unknown', why: 'advisory ranges unreadable' };
-      return { kind: 'fix', version: v, tier };
+      // The lowest version clear of High and Critical can still carry lesser advisories a patch or two above it doesn't
+      // (25 Dec: next 15.5.28 had three, 15.5.31 none, and agents pinned what they were told).
+      const clear = clearest(tiers[tier], v, tier, (c) => live.every((x) => affects(x, name, c) === false));
+      return { kind: 'fix', version: clear ?? v, tier, ...(clear ? { clear: true } : {}) };
     }
   }
   return { kind: 'none' };
@@ -435,7 +443,7 @@ export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cach
 /** A version as npm says it, for people: why a safe version was picked (guard and server say it the same way). */
 export const fixWhy = (version, fix) => {
   const major = `${parseVer(version)?.major ?? '?'}.x`;
-  return { same: `lowest ${major} with no High or Critical advisory`, older: `nearest safe ${major} (none at or above ${version})`,
+  return { same: `lowest ${major} with no ${fix.clear ? 'known' : 'High or Critical'} advisory`, older: `nearest safe ${major} (none at or above ${version})`,
     major: `no safe ${major}; lowest safe version overall`, 'older-major': `no safe ${major} or newer; nearest safe version` }[fix.tier];
 };
 export const sevName = (sev) => (sev === 'CRITICAL' ? 'Critical' : 'High');

@@ -376,7 +376,7 @@ export function verdictCache(sessionId, stateDir, now = Date.now()) {
     set: (n, ver, r) => {
       if (!okVer(n, ver) && !(ver === '*' && r?.kind === 'missing')) return;
       const keep = r === null ? 'c' : r?.kind === 'missing' ? { kind: 'missing', ...(r.suggestion ? { suggestion: r.suggestion } : {}) } : r?.kind === 'malware' ? { kind: 'malware', id: r.id }
-        : r?.kind === 'cve' && (r.fix?.kind === 'fix' || r.fix?.kind === 'none') ? { kind: 'cve', id: r.id, sev: r.sev, fix: r.fix.kind === 'fix' ? { kind: 'fix', version: r.fix.version, tier: r.fix.tier } : { kind: 'none' } } : undefined;
+        : r?.kind === 'cve' && (r.fix?.kind === 'fix' || r.fix?.kind === 'none') ? { kind: 'cve', id: r.id, sev: r.sev, fix: r.fix.kind === 'fix' ? { kind: 'fix', version: r.fix.version, tier: r.fix.tier, ...(r.fix.clear === true ? { clear: true } : {}) } : { kind: 'none' } } : undefined;
       if (keep === undefined || !valid(keep, n)) return;
       v[key(n, ver)] = { at: now, r: keep }; dirty = true;
     },

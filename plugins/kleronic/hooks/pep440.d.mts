@@ -1,6 +1,7 @@
 // Types for pep440.mjs: Python versions and version ranges.
 export type PySpec = [op: string, version: string, wildcard: boolean][];
 export type PyVersion = { epoch: number; release: number[]; pre: [string, number] | null; post: number | null; dev: number | null; local: string[] | null };
+export function pyName(name: unknown): string;
 export function parsePy(v: unknown): PyVersion | null;
 export function cmpPy(a: string, b: string): number;
 export function isPre(v: string): boolean;

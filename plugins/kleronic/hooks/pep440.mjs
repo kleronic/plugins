@@ -1,6 +1,9 @@
 // Python versions and version ranges, as PEP 440 and pip read them: epochs, any number of parts, a1/b2/rc1, .post1, .dev0, +local.
 // npm's are semver and live in advisories.mjs; the two never read each other's.
 
+/** A project's name as PyPI compares them: case, and runs of - _ . are one. */
+export const pyName = (n) => String(n).toLowerCase().replace(/[-_.]+/g, '-');
+
 const VERSION = /^v?(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|a|beta|b|preview|pre|c|rc)[-_.]?(\d+)?)?(?:-(\d+)|[-_.]?(post|rev|r)[-_.]?(\d+)?)?(?:[-_.]?(dev)[-_.]?(\d+)?)?(?:\+([a-z0-9]+(?:[-_.][a-z0-9]+)*))?$/i;
 const PRE = { alpha: 'a', a: 'a', beta: 'b', b: 'b', preview: 'rc', pre: 'rc', c: 'rc', rc: 'rc' };
 

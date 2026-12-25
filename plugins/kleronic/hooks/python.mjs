@@ -5,14 +5,14 @@
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
-import { parseSpec, pinned } from './pep440.mjs';
+import { parseSpec, pinned, pyName } from './pep440.mjs';
 import { shellSets } from './registry-of.mjs';
 import { CONFIG_MAX, readPlain, up } from './safe.mjs';
 import { readToml } from './toml.mjs';
 
 const words = (s) => new Set(s.trim().split(/\s+/));
 /** PEP 503: one spelling for `Flask_SQLAlchemy` and `flask-sqlalchemy`. */
-export const pyName = (n) => String(n).toLowerCase().replace(/[-_.]+/g, '-');
+export { pyName };
 export const isPip = (name) => /^pip(?:[23](?:\.\d+)?)?$/.test(name);
 export const isPython = (name) => /^(?:python(?:[23](?:\.\d+)?)?w?|py|pypy3?)$/.test(name);
 export const isPyTool = (name) => isPip(name) || isPython(name) || name === 'uv' || name === 'uvx' || name === 'pipx';
