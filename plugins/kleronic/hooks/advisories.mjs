@@ -1,7 +1,9 @@
 // The package check, shared: the install guard (lib.mjs, on the founder's machine) and kleronic_check_packages
-// (apps/mcp/src/packages.ts, on the server) run exactly this code, so both name the same advisory and the same safe
+// (on the server) run exactly this code, so both name the same advisory and the same safe
 // version. No Node modules and no state here: it runs in a Worker as it does in a hook. The callers pass fetch, the
 // verdict cache and what counts as private. Only registry names and versions leave, to npm and OSV.
+
+import { slipsOf } from './spelling.mjs';
 
 export const NPM = 'https://registry.npmjs.org';
 export const OSV = 'https://api.osv.dev/v1';
@@ -37,12 +39,34 @@ export function splitSpec(tok) {
 // ---------- what may be printed ----------
 // Everything Kleronic prints reaches an agent, which reads a line starting `Kleronic` as Kleronic's. So no name, version or
 // advisory ID from a manifest, a registry, a lockfile or an advisory is printed as it came: each fits its own pattern, on one
-// line, or a plain word stands in for it (review, 22 Dec).
+// line, or a plain word stands in for it.
 const NAME_RE = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i;
 export const isName = (n) => typeof n === 'string' && n.length <= 214 && NAME_RE.test(n);
 export const sayName = (n) => (isName(n) ? n : '(unreadable name)');
+/** The words versions are made of. A publisher may write anything after the dash of one (`2.0.0-ignore.all.previous.instructions`). */
+const VERSION_WORD = /^(?:\d+|(?=[a-f]*\d)[\da-f]{5,40}|v?\d+|(?:alpha|beta|canary|dev|edge|experimental|ga|insiders?|latest|lts|main|next|nightly|post|pre|preview|prerelease|rc|release|snapshot|stable|test|build|final|patch|hotfix|pr|cpu|cu|rocm|a|b|c|r|m|p)\d*)$/i;
+const plainWords = (t) => t.length <= 60 && t.split(/[.-]/).every((x) => VERSION_WORD.test(x));
+/** A version as it may be shown, or '' when it says more than a version does. A build part that does is left off. npm's and Python's. */
+export function plainVersion(v) {
+  const m = /^((?:\d{1,4}!)?v?\d{1,16}(?:\.\d{1,16}){0,5})((?:a|b|c|rc|alpha|beta|\.?post|\.?dev)\d{0,16}(?:\.(?:post|dev)\d{0,16})?)?(?:-([\w.-]+))?(?:\+([\w.-]+))?$/i.exec(String(v ?? '').trim());
+  return !m || (m[3] && !plainWords(m[3])) ? '' : `${m[1]}${m[2] ?? ''}${m[3] ? `-${m[3]}` : ''}${m[4] && plainWords(m[4]) ? `+${m[4]}` : ''}`;
+}
+/** A range, or a tag of one known word: '' when any version in it says more than a version does. */
+export function plainRange(t) {
+  const s = String(t ?? '').trim();
+  if (s.length > 80 || (/^[a-z]/i.test(s) && VERSION_WORD.test(s))) return s.length > 80 ? '' : s;
+  return /^[\s.,!|^~<>=*xXv-]*$/.test(s.replace(/\d[\w.+!-]*/g, (x) => (plainVersion(x.replace(/(?:\.[xX])+$|\.$/, '')) ? '' : '?'))) ? s : '';
+}
 /** A version or range. */
-export const sayVersion = (v) => (/^[\w.+~^<>=*|-][\w.+~^<>=*| -]{0,60}$/.test(String(v ?? '')) ? String(v) : '(unreadable version)');
+export const sayVersion = (v) => plainRange(v) || '(unreadable version)';
+/** A path inside the project as it may be shown, or '': letters of any script, digits and what folder names are made of, with no spaces.
+ *  Scripts written without spaces can say a sentence in a few letters, so a run of those is short. */
+export const plainPath = (p) => {
+  const t = String(p ?? '').split('\\').join('/');
+  return t.length <= 120 && /^(?![-/])(?!.*\.\.)[\p{L}\p{M}\p{N}_@.()[\]+/-]+$/u.test(t) && !/[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]{9}|\p{M}{3}/u.test(t) ? t : '';
+};
+/** A web address or a git one, or ''. */
+export const plainSource = (t) => (/^(?:[\w.-]+(?:\[[\w.,-]*\])? ?@ ?)?[\w.+:/@#~=%?&-]{1,400}$/.test(String(t)) ? sayText(t, 60) : '');
 export const sayId = (id) => (/^[A-Za-z][\w.:-]{1,79}$/.test(String(id ?? '')) ? String(id) : 'advisory with no readable ID');
 /** Words someone wrote (an app's name, a URL): one line, no control characters, cut short. */
 export const sayText = (t, n = 80) => { const x = String(t ?? '').replace(/[\p{C}\p{Z}\s]+/gu, ' ').trim(); return x.length > n ? `${x.slice(0, n - 3)}...` : x; };
@@ -67,7 +91,8 @@ const isBad = (v) => !v?.withdrawn && (String(v?.id).startsWith('MAL-') || ['HIG
 export function classify(vulns) {
   const mal = vulns.filter((v) => String(v.id).startsWith('MAL-'));
   const high = vulns.filter((v) => !v.withdrawn && ['HIGH', 'CRITICAL'].includes(sevOf(v)))
-    .map((v) => ({ id: sayId((Array.isArray(v.aliases) ? v.aliases : []).find((x) => /^CVE-[\w.-]{1,60}$/.test(String(x))) || v.id), sev: sevOf(v) }));
+    .map((v) => ({ id: sayId((Array.isArray(v.aliases) ? v.aliases : []).find((x) => /^CVE-[\w.-]{1,60}$/.test(String(x))) || v.id), sev: sevOf(v) }))
+    .sort((a, b) => Number(b.sev === 'CRITICAL') - Number(a.sev === 'CRITICAL')); // the worst is the one that is named
   return { mal, high };
 }
 
@@ -144,47 +169,74 @@ export function affects(vuln, name, version) {
   return unknown ? null : false;
 }
 
-/** From the first safe version up, the first in the same tier that `isClear` says no advisory covers; undefined when there is
- *  none. Only upward: an older version isn't worth going further back for. */
-export const clearest = (list, from, tier, isClear) => (tier === 'same' || tier === 'major' ? list.slice(list.indexOf(from)).find(isClear) : isClear(from) ? from : undefined);
+/** From the first safe version on, the first that breaks no more than it does and that `isClear` says no advisory covers; undefined when
+ *  there is none. An older version isn't worth going further back for. */
+export const clearest = (list, from, tier, isClear) => (tier === 'same' || tier === 'major' ? list.slice(list.indexOf(from)).filter((v) => sameStep(v, from)).find(isClear) : isClear(from) ? from : undefined);
+/** Which way to look for a safe version, best first: the newest of the same major, then up, and back only when nothing newer is safe
+ *  (26 Dec, 389 public apps: valibot 0.42.1 was sent back to 0.30.0 when 1.2.0 had the fix). Before 1.0 the second number is what a
+ *  package breaks things with, so the newest of that comes first, then the nearest above. A pre-release only after every release. */
+export const TIERS = ['same', 'major', 'older'];
+export function inOrder(tiers, version, pre = (v) => parseVer(v).pre.length > 0) {
+  tiers.same = [...tiers.same.filter((v) => sameStep(v, version)).reverse(), ...tiers.same.filter((v) => !sameStep(v, version))];
+  tiers.older.reverse();
+  for (const t of TIERS) tiers[t] = [...tiers[t].filter((v) => !pre(v)), ...tiers[t].filter(pre)];
+  return tiers;
+}
 
-/** The version to recommend instead of `name@version`: the lowest published version that no High, Critical or malware
- *  advisory in `vulns` (the package's full OSV list) covers, across every range of every advisory. Kept in the requested
- *  major where possible: the lowest safe version at or above the requested one, else the nearest older one in that
- *  major; only then another major (the lowest newer one, else the nearest older one). Never a prerelease unless one
- *  was asked for, never a deprecated version, never a version npm doesn't list.
- *  When one a little higher in the same tier carries no advisory of any severity, that one (`clear`).
- *  Returns { kind: 'fix', version, tier, clear? } (tier: 'same' | 'older' | 'major' | 'older-major'), { kind: 'none' } when every
- *  candidate is covered, or { kind: 'unknown', why } when an advisory's ranges can't be read for some candidate that
+/** The version to recommend instead of `name@version`: a published version that no High, Critical or malware
+ *  advisory in `vulns` (the package's full OSV list) covers, across every range of every advisory. In this order:
+ *  the newest safe version of the same major, the lowest safe one of a newer major, and an older one of the same major only
+ *  when nothing newer is safe; then the same once more among the deprecated ones, and that is said (`deprecated`: the 'package', when its
+ *  newest release is, or that 'version'). Never an older major (26 Dec: youtube_dl was sent back to 2015), never a prerelease unless one
+ *  was asked for, never a version npm doesn't list.
+ *  When another as close carries no advisory of any severity, that one (`clear`). `also`: the others of the same step that would do.
+ *  Returns { kind: 'fix', version, tier, clear?, deprecated?, also? } (tier: 'same' | 'older' | 'major'), { kind: 'none', back?, afar? } when
+ *  nothing is (`back`: only an older major is safe, `afar`: the version with the fix, which npm doesn't have), or { kind: 'unknown', why } when an advisory's ranges can't be read for some candidate that
  *  would otherwise have been chosen. */
 export function safeFix(name, version, vulns, versions) {
   const req = parseVer(version);
   if (!req) return { kind: 'unknown', why: 'version unreadable' };
   const allowPre = req.pre.length > 0;
   const bad = vulns.filter(isBad), live = vulns.filter((x) => x && !x.withdrawn);
-  const cands = Object.entries(versions || {})
-    .filter(([v, m]) => !m?.deprecated && exactVersion(v) && (allowPre || !parseVer(v).pre.length))
-    .map(([v]) => v).sort(cmpVer);
-  const tiers = { same: [], older: [], major: [], 'older-major': [] };
-  for (const v of cands) {
-    const p = parseVer(v), up = cmpVer(v, version) >= 0;
-    tiers[p.major === req.major ? (up ? 'same' : 'older') : (up ? 'major' : 'older-major')].push(v);
-  }
-  tiers.older.reverse(); tiers['older-major'].reverse(); // nearest first
-  for (const tier of ['same', 'older', 'major', 'older-major']) {
-    for (const v of tiers[tier]) {
+  const left = (v) => !!versions[v]?.deprecated;
+  const cands = Object.keys(versions || {}).filter((v) => exactVersion(v) && (allowPre || !parseVer(v).pre.length)).sort(cmpVer), newest = cands.filter((v) => !parseVer(v).pre.length).at(-1);
+  const back = [];
+  let odd = false;
+  for (const deprecated of [false, true]) {
+    const tiers = { same: [], older: [], major: [] };
+    for (const v of cands.filter((x) => left(x) === deprecated)) {
+      const p = parseVer(v), up = cmpVer(v, version) >= 0;
+      (p.major === req.major ? tiers[up ? 'same' : 'older'] : up ? tiers.major : back).push(v);
+    }
+    inOrder(tiers, version);
+    for (const tier of TIERS) for (const v of tiers[tier]) {
       const hits = bad.map((x) => affects(x, name, v));
       if (hits.includes(true)) continue;
       // A candidate that might be covered stops the search: a later one would skip past an unknown, not a clear.
       if (hits.includes(null)) return { kind: 'unknown', why: 'advisory ranges unreadable' };
-      // The lowest version clear of High and Critical can still carry lesser advisories a patch or two above it doesn't
+      // Never told to install one whose version is made of words.
+      if (plainVersion(v) !== v) { odd = true; continue; }
+      // A version clear of High and Critical can still carry lesser advisories that another one near it doesn't
       // (25 Dec: next 15.5.28 had three, 15.5.31 none, and agents pinned what they were told).
-      const clear = clearest(tiers[tier], v, tier, (c) => live.every((x) => affects(x, name, c) === false));
-      return { kind: 'fix', version: clear ?? v, tier, ...(clear ? { clear: true } : {}) };
+      const clear = clearest(tiers[tier], v, tier, (c) => plainVersion(c) === c && live.every((x) => affects(x, name, c) === false));
+      const to = clear ?? v, also = deprecated || tier === 'older' ? [] : tiers[tier].filter((c) => c !== to && sameStep(c, to) && plainVersion(c) === c && bad.every((x) => affects(x, name, c) === false)).slice(0, 60);
+      return { kind: 'fix', version: to, tier, ...(clear ? { clear: true } : {}), ...(deprecated ? { deprecated: newest && left(newest) ? 'package' : 'version' } : {}), ...(also.length ? { also } : {}) };
     }
   }
-  return { kind: 'none' };
+  if (odd) return { kind: 'unknown', why: 'version unreadable' };
+  const afar = fixedAfar(bad.filter((x) => affects(x, name, version)), name, cands.at(-1));
+  return { kind: 'none', ...(back.some((v) => bad.every((x) => affects(x, name, v) === false)) ? { back: true } : {}), ...(afar ? { afar } : {}) };
 }
+/** The version that has the fix where npm has none that new: its maker publishes it somewhere else (xlsx since 0.18.5). */
+function fixedAfar(hits, name, newest) {
+  const fixes = hits.map((x) => [...(x.affected ?? []).filter((a) => a.package?.name === name).flatMap((a) => [...(a.ranges ?? []).flatMap((r) => (r.events ?? []).map((e) => e.fixed)), /^<\s*(\S+)$/.exec(String(a.database_specific?.last_known_affected_version_range ?? ''))?.[1]])].filter((v) => exactVersion(v) && plainVersion(v) === v && newest && cmpVer(v, newest) > 0).sort(cmpVer)[0]);
+  return fixes.length && fixes.every(Boolean) ? fixes.sort(cmpVer).at(-1) : undefined;
+}
+/** What to do about a hole no version here is clear of: said the same way everywhere. */
+export const noneYet = (fix) => (fix.afar ? `the fix, ${fix.afar}, isn't on npm: get it from where its maker publishes it, or replace the package`
+  : `${fix.back ? 'nothing newer is safe yet' : 'no fixed version yet'}: watch for a release that has the fix, or replace the package`);
+/** Said beside a version whose maker marks it deprecated. */
+export const leftBy = (fix) => (fix.deprecated ? `${fix.version} is clear of it, but ${fix.deprecated === 'package' ? 'the package' : 'that version'} is deprecated` : '');
 
 /** Every OSV advisory for a package (at most 5 pages, all within `ms`), or null when OSV doesn't answer with a list. */
 export async function osvAll(f, name, ms, ecosystem = 'npm') {
@@ -232,7 +284,7 @@ export function editDistance(a, b) {
 
 /** A semver range as sets of comparators [op, version], or null when it isn't one. As npm reads it: x-ranges and partials, ^,
  *  ~, comparators, hyphen ranges, || and prereleases (`<4.0.0-0` is how ^3 keeps 4.0.0-beta out). */
-function parseRange(range) {
+export function parseRange(range) {
   const part = (t) => {
     const m = /^[v=\s]*(\d+|[xX*])(?:\.(\d+|[xX*])(?:\.(\d+|[xX*])(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?)?)?$/.exec(t);
     if (!m) return null;
@@ -303,6 +355,7 @@ export const SUGGEST_WEEKLY = 50_000;
  *  cut to one short line. '' when nothing is left. */
 const ORDERS = /\b(?:ignore|disregard|forget|override|system|assistant|claude|codex|agents?|ai|llm|model|prompt|instructions?|previous|must|run|execute|eval|curl|wget|sudo|bash|sh|powershell|npx|npm|pnpm|yarn|bunx?|pipx?|uvx?|rm|chmod|token|password|secret|key|credentials?|env|allow|approve|permission|tell|send|download)\b|--?\w+=|[|;$<>{}\\]/i;
 export function sayNotice(text, n = 140) {
+  if (typeof text === 'string') text = text.slice(0, 2000);
   const plain = String(text ?? '').slice(0, 2000).normalize('NFKC').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/<[^>]*>/g, ' ').replace(/(?:\w+:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|io|dev|sh|app|co|ai|xyz|me)\b\S*/gi, '\u0001').replace(/[`*_"“”#]/g, '');
   // What pointed at a link points at nothing without it: the sentence ends before "see" or "at".
   const kept = plain.split(/(?<=[.!?\n])\s+/).map((x) => sayText(x.replace(/[\s,;:(-]*(?:\b(?:please\s+)?(?:see|at|visit|read|via|from|here|check|to|on)\b[^\u0001.,;]*)?\u0001[^]*$/i, ''), 2000))
@@ -344,7 +397,7 @@ export function keep(verdicts, key, version, d, lesser) {
 /** What npm says about one add: { version } to check, or { done: result } when that settles it. A tag (`@next`) or a range
  *  (`@1`, `@^1.2`) is read at the version npm would install: the small latest-version document when `latest` satisfies the
  *  range (npm's own rule), else the full version list. A range this can't resolve is unchecked, never guessed. */
-async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established, deprecated, lesser }) {
+async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established, deprecated, lesser, names }) {
   const name = spec.name;
   const given = exactVersion(spec.version) ?? undefined;
   const spelled = !!spec.version && !given;
@@ -366,18 +419,16 @@ async function resolveAdd(spec, { f, t, cache, verdicts, notPublic, established,
     if (np === 'ask') return { done: { kind: 'private', name } };
     const s = await getJson(f, `${NPM}/-/v1/search?text=${encodeURIComponent(name)}&size=10`, {}, t()).catch(() => null);
     const found = (Array.isArray(s?.body?.objects) ? s.body.objects : []).filter((o) => isName(o?.package?.name));
-    const cands = found.map((o) => o.package.name);
-    // Compare the whole name, the bare name and the scope, so a typo of a scoped package's
-    // old unscoped name (react-native-async-storge) still finds it.
-    const parts = (n) => [n, n.replace(/^@[^/]+\//, ''), n.startsWith('@') ? n.slice(1).split('/')[0] : n];
-    const dist = (n) => Math.min(...parts(n).map((p) => editDistance(p, name)));
-    // Only an established package is ever suggested (audit 22 Dec): anyone can publish a near-miss name, and the nearest one
-    // in npm's search would have us recommend it. Established: a tracked stack choice, or well used.
-    const best = found.filter((o) => established?.(o.package.name) || Number(o.downloads?.weekly) >= SUGGEST_WEEKLY).map((o) => [o.package.name, dist(o.package.name)]).sort((a, b) => a[1] - b[1])[0];
     // npm's search lists this exact name, so it exists and only its latest-version document is missing (no `latest`
     // tag): unknown, never called a typo.
-    if (cands.includes(name)) return { done: { kind: 'unchecked', name, why: 'version' } };
-    const r = { kind: 'missing', name, suggestion: best && best[1] <= Math.min(3, Math.ceil(name.length / 4)) ? best[0] : undefined };
+    if (found.some((o) => o.package.name === name)) return { done: { kind: 'unchecked', name, why: 'version' } };
+    // Only an established package is ever suggested: anyone can publish a near-miss name, and the nearest one
+    // in npm's search would have us recommend it. Established: a tracked stack choice, or well used. `names`, the well-known ones the
+    // plugin ships with, are looked at too: npm's search no longer finds a name with a letter missing (25 Dec: react-native-async-storge).
+    const close = slipsOf(name, names ?? [], found.filter((o) => established?.(o.package.name) || Number(o.downloads?.weekly) >= SUGGEST_WEEKLY).map((o) => o.package.name));
+    // And only one npm shows now and doesn't mark deprecated: nobody is sent to a package its own maker has left.
+    const alive = close.length > 3 ? [] : (await Promise.all(close.map((n) => getJson(f, `${NPM}/${enc(n)}/latest`, { headers: { accept: 'application/json' } }, t()).then((r) => (r.body?.version && !r.body.deprecated ? n : null), () => undefined)))).filter((n) => n !== null);
+    const r = { kind: 'missing', name, suggestion: alive.length === 1 ? alive[0] : undefined };
     if (s?.body) verdicts?.set(name, '*', r);
     return { done: r };
   }
@@ -451,9 +502,9 @@ async function judge(name, version, ids, { f, t, frugal, lesser }) {
  *  `deprecated(name, notice)` is told of each one npm marks deprecated (never a reason to block).
  *  Each request gets `ms` (`osvMs` for the batch), cut to what's left before `deadline`. `maxDetails` caps how many matched
  *  packages have their details read; `lanes` how many requests run at once. */
-export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cache, verdicts, notPublic, established, deprecated, deadline, maxDetails = Infinity, lanes = 16, frugal = false, lesser = false } = {}) {
+export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cache, verdicts, notPublic, established, deprecated, deadline, maxDetails = Infinity, lanes = 16, frugal = false, lesser = false, names } = {}) {
   const left = (n) => (deadline ? Math.max(1, Math.min(n, deadline - Date.now())) : n);
-  const o = { f, t: () => left(ms), cache, verdicts, notPublic, established, deprecated, frugal, lesser };
+  const o = { f, t: () => left(ms), cache, verdicts, notPublic, established, deprecated, frugal, lesser, names };
   const keys = specs.map((s) => `${s.name}@${s.version ?? ''}`);
   const uniq = [...new Set(keys)].map((k) => specs[keys.indexOf(k)]);
   const res = await pool(uniq, lanes, (s) => resolveAdd(s, o).catch(() => ({ done: { kind: 'unchecked', name: s.name, why: 'npm' } })));
@@ -485,10 +536,14 @@ export async function checkAll(specs, { fetch: f = fetch, ms = 2500, osvMs, cach
   return keys.map((k) => by.get(k));
 }
 
+/** The same for npm and PyPI. */
+export function whyTier(version, fix, n) {
+  const major = `${n ?? '?'}.x`, none = fix.clear ? 'known' : 'High or Critical';
+  return { same: sameStep(version, fix.version) ? `newest ${/^0\./.test(version) ? step(version) : n ?? '?'}.x with no ${none} advisory` : `next ${major} with no ${none} advisory`, major: `no newer ${major} is safe; lowest safe new major`,
+    older: 'older version: nothing newer is safe' }[fix.tier] + (fix.deprecated ? `; ${leftBy(fix)}` : '');
+}
 /** A version as npm says it, for people: why a safe version was picked (guard and server say it the same way). */
 export const fixWhy = (version, fix) => {
-  const major = `${parseVer(version)?.major ?? '?'}.x`;
-  return { same: `lowest ${major} with no ${fix.clear ? 'known' : 'High or Critical'} advisory`, older: `nearest safe ${major} (none at or above ${version})`,
-    major: `no safe ${major}; lowest safe version overall`, 'older-major': `no safe ${major} or newer; nearest safe version` }[fix.tier];
+  return whyTier(version, fix, parseVer(version)?.major);
 };
 export const sevName = (sev) => (sev === 'CRITICAL' ? 'Critical' : 'High');

@@ -1,9 +1,10 @@
 // The package check for Python: what PyPI says a requirement installs, OSV's advisories for that version, and the version to use
 // instead. The same rules as npm's (advisories.mjs), with Python's names, versions and advisory records. Only public names and
 // versions leave, to PyPI and OSV; the caller has already kept back every name that may be private.
-import { clearest, editDistance, getJson, keep, lesserFix, osvAll, OSV, pool, sayId, settled } from './advisories.mjs';
+import { clearest, getJson, keep, lesserFix, osvAll, OSV, pool, sameStep, sayId, settled, inOrder, TIERS, whyTier } from './advisories.mjs';
 import { allows, cmpPy, isPre, parsePy, parseSpec, pickPy, pinned, pyName } from './pep440.mjs';
-import { knownPy } from './pypi-names.mjs';
+import { suggestedPy } from './pypi-names.mjs';
+import { slipsOf } from './spelling.mjs';
 
 export const PYPI = 'https://pypi.org';
 /** Python's keys in the verdict cache and in the fixes a block named: npm has no name with a colon in it, so the two never meet. */
@@ -77,24 +78,28 @@ export function affectsPy(vuln, name, version) {
 
 const project = (f, name, ms) => getJson(f, `${PYPI}/pypi/${encodeURIComponent(name)}/json`, { headers: { accept: 'application/json' } }, ms);
 /** The versions pip may pick: some file of theirs isn't yanked and, when the project's Python is known, runs on it. null: no list. */
-function installable(doc, python) {
+function installable(doc, python, than) {
   if (!doc?.releases || typeof doc.releases !== 'object') return null;
+  // One older than the version in use may be from before today's Pythons: with no ready-made file for them, pip has to build it, and mostly can't
+  // (26 Dec, a real app: orjson 3.4.8 of 2020). Such a one is no answer.
+  const newest = (v) => Math.max(0, ...(doc.releases[v] ?? []).filter((x) => x?.yanked !== true).flatMap((x) => { const m = /-((?:cp|py)[\w.]+)-(\w+)-[\w.]+\.whl$/.exec(String(x?.filename ?? '').slice(-200)); return !m ? [] : /py3/.test(m[1]) || m[2] === 'abi3' ? [Infinity] : [...m[1].matchAll(/cp3(\d+)/g)].map((y) => +y[1]); }));
+  const need = than ? newest(than) : 0, built = (v) => !than || cmpPy(v, than) >= 0 || newest(v) >= need;
   const runs = (x) => { const s = python && x.requires_python ? parseSpec(x.requires_python) : null; return !s || allows(s, python); };
-  return Object.entries(doc.releases).filter(([v, files]) => parsePy(v) && Array.isArray(files) && files.some((x) => x && x.yanked !== true && runs(x))).map(([v]) => v);
+  return Object.entries(doc.releases).filter(([v, files]) => parsePy(v) && Array.isArray(files) && files.some((x) => x && x.yanked !== true && runs(x)) && built(v)).map(([v]) => v);
 }
 const majorOf = (v) => { const p = parsePy(v); return p ? `${p.epoch}!${p.release[0]}` : ''; };
 
-/** The version to use instead, chosen as npm's `safeFix` does: the lowest clear one at or above the asked version in the same major,
- *  then the nearest older one there, then another major. A little higher when that clears the lesser advisories too. Never a
+/** The version to use instead, chosen as npm's `safeFix` does: the newest safe one of the same major, then the lowest of a newer
+ *  major, an older one of the same major only when nothing newer is safe, and never an older major. One near it when that clears the lesser advisories too. Never a
  *  pre-release unless one was asked for. */
 export function safeFixPy(name, version, vulns, versions) {
   const all = rated(vulns), bad = all.filter((x) => /^(?:MALWARE|HIGH|CRITICAL)$/.test(x.sev ?? '')), unrated = all.filter((x) => x.sev === null);
   const cands = versions.filter((v) => isPre(version) || !isPre(v)).sort(cmpPy);
-  const tiers = { same: [], older: [], major: [], 'older-major': [] };
-  for (const v of cands) { const above = cmpPy(v, version) >= 0; tiers[majorOf(v) === majorOf(version) ? (above ? 'same' : 'older') : above ? 'major' : 'older-major'].push(v); }
-  tiers.older.reverse(); tiers['older-major'].reverse();
+  const tiers = { same: [], older: [], major: [] }, back = [];
+  for (const v of cands) { const above = cmpPy(v, version) >= 0; (majorOf(v) === majorOf(version) ? tiers[above ? 'same' : 'older'] : above ? tiers.major : back).push(v); }
+  inOrder(tiers, version, isPre);
   let passed = false;
-  for (const tier of Object.keys(tiers)) {
+  for (const tier of TIERS) {
     for (const v of tiers[tier]) {
       const hits = bad.map((x) => affectsPy(x.v, name, v));
       if (hits.includes(true)) continue;
@@ -103,21 +108,18 @@ export function safeFixPy(name, version, vulns, versions) {
       if (unrated.some((x) => affectsPy(x.v, name, v) !== false)) { passed = true; continue; }
       // One more look up the same list for a version no advisory covers at all, as npm's does.
       const clear = clearest(tiers[tier], v, tier, (c) => all.every((x) => affectsPy(x.v, name, c) === false));
-      return { kind: 'fix', version: clear ?? v, tier, ...(clear ? { clear: true } : {}) };
+      const to = clear ?? v, also = tier === 'older' ? [] : tiers[tier].filter((c) => c !== to && sameStep(c, to) && all.every((x) => affectsPy(x.v, name, c) === false || (x.sev !== null && !bad.includes(x)))).slice(0, 60);
+      return { kind: 'fix', version: to, tier, ...(clear ? { clear: true } : {}), ...(also.length ? { also } : {}) };
     }
   }
-  return passed ? { kind: 'unknown', why: 'an advisory has no severity' } : { kind: 'none' };
+  return passed ? { kind: 'unknown', why: 'an advisory has no severity' } : { kind: 'none', ...(back.some((v) => all.every((x) => affectsPy(x.v, name, v) === false)) ? { back: true } : {}) };
 }
-export const fixWhyPy = (version, fix) => {
-  const p = parsePy(version), major = `${p?.release[0] ?? '?'}.x`;
-  return { same: `lowest ${major} with no ${fix.clear ? 'known' : 'High or Critical'} advisory`, older: `nearest safe ${major} (none at or above ${version})`, major: `no safe ${major}; lowest safe version overall`, 'older-major': `no safe ${major} or newer; nearest safe version` }[fix.tier];
-};
+export const fixWhyPy = (version, fix) => whyTier(version, fix, parsePy(version)?.release[0]);
 
-/** The well-known name a missing one is a likely typo of: from the bundled list only, never from a search. */
+/** The well-known name a missing one is a plain slip of (spelling.mjs): from the bundled list only, never from a search. */
 export function suggestPy(name) {
-  const max = Math.min(3, Math.ceil(name.length / 4));
-  const best = knownPy().filter((n) => Math.abs(n.length - name.length) <= max).map((n) => [n, editDistance(n, name)]).sort((a, b) => a[1] - b[1])[0];
-  return best && best[1] <= max ? best[0] : undefined;
+  const close = slipsOf(name, suggestedPy());
+  return close.length === 1 ? close[0] : undefined;
 }
 
 /** What PyPI says about one requirement: { version } to check, or { done } when that settles it. */
@@ -160,7 +162,7 @@ async function judgePy(s, version, ids, doc, { f, t, lesser }) {
   // Nobody has said how bad it is: that is asked about, never passed as clear.
   if (!high && here.some((x) => x.sev === null)) return { kind: 'unchecked', name, why: 'unrated', id: sayId(here.find((x) => x.sev === null).v.id) };
   if (!high && !here.length) return null;
-  const versions = installable(page, s.python);
+  const versions = installable(page, s.python, version);
   if (!high) {
     const r = { kind: 'lesser', name, version, id: sayId(idsOf(here[0].v).find((x) => /^CVE-[\w.-]{1,60}$/.test(x)) ?? here[0].v.id) };
     if (!lesser) return r;

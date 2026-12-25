@@ -5,6 +5,7 @@
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { plainPath, plainSource } from './advisories.mjs';
 import { parseSpec, pinned, pyName } from './pep440.mjs';
 import { shellSets } from './registry-of.mjs';
 import { CONFIG_MAX, inProject, readPlain, up } from './safe.mjs';
@@ -17,7 +18,7 @@ export const isPip = (name) => /^pip(?:[23](?:\.\d+)?)?$/.test(name);
 export const isPython = (name) => /^(?:python(?:[23](?:\.\d+)?)?w?|py|pypy3?)$/.test(name);
 export const isPyTool = (name) => isPip(name) || isPython(name) || name === 'uv' || name === 'uvx' || name === 'pipx';
 /** A file of Python requirements, by its name. */
-export const isPyFile = (path) => /(?:^|[\\/])(?:pyproject\.toml|[\w.-]*requirements[\w.-]*\.(?:txt|in)|requirements[\\/][\w.-]+\.(?:txt|in))$/i.test(path) && !/[\\/](?:site-packages|node_modules)[\\/]/.test(path);
+export const isPyFile = (path) => /(?:^|[\\/])(?:pyproject\.toml|[\w.-]*requirements[\w.-]*\.(?:txt|in)|(?:[\w.-]*[._-])?reqs?(?:[._-][\w.-]*)?\.(?:txt|in)|requirements[\\/][\w.-]+\.(?:txt|in))$/i.test(path) && !/[\\/](?:site-packages|node_modules)[\\/]/.test(path);
 const isToml = (path) => /(?:^|[\\/])pyproject\.toml$/i.test(path);
 
 // ---------- one requirement ----------
@@ -27,7 +28,7 @@ const isToml = (path) => /(?:^|[\\/])pyproject\.toml$/i.test(path);
 export function parseReq(text) {
   const t = String(text).trim();
   if (!t || t.length > 500) return null;
-  const at = /^([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*@\s*(\S.*)$/.exec(t);
+  const at = /^([A-Za-z0-9][\w.-]*)\s{0,9}(?:\[[^\]]{0,500}\])?\s{0,9}@\s*(\S.*)$/.exec(t);
   const src = at ? at[2] : t;
   if (/^(?:file:|\.{1,2}(?:[\\/[]|$)|[\\/~]|[A-Za-z]:[\\/])/i.test(src)) return { path: src };
   if (/^(?:[a-z][\w+.-]*:\/\/|git\+|git@)/i.test(src)) return { remote: src };
@@ -174,33 +175,47 @@ export function tomlReqs(text, { project = false } = {}) {
   const tables = (t) => Object.values(t && typeof t === 'object' ? t : {}).flatMap(strings);
   return [...strings(j.project?.dependencies), ...(project ? [] : [...tables(j.project?.['optional-dependencies']), ...tables(j['dependency-groups']), ...strings(j.tool?.uv?.['dev-dependencies']), ...strings(j['build-system']?.requires)])];
 }
+/** A requirements.txt that is a page of words (what the app must do, or needs on the machine) and no list: pip stops at its first line.
+ *  One word on a line can be a package or a heading, so only a line with a version, an extra, an option or an address speaks for a list, and only one of several words against it. */
+export function notAList(text) {
+  let list = 0, words = 0;
+  for (const raw of text.slice(0, 200_000).replace(/^\uFEFF/, '').replace(/\\\r?\n/g, '').split(/\r?\n/)) {
+    const line = raw.slice(0, 2000).replace(/\s+/g, ' ').replace(/(?:^|\s)#.*$/, '').trim();
+    if (!line) continue;
+    const bare = line.replace(/ --?[a-z].*$/i, ''), r = /^-/.test(line) ? null : parseReq(bare);
+    if (/^--?[A-Za-z]/.test(line) || (r && !/^[\w.-]+$/.test(bare))) list++; else if (!r && /\S \S/.test(line)) words++;
+  }
+  return words > list;
+}
 const FILES_MAX = 20;
 const DEPTH_MAX = 8;
 /** What a requirements file holds, with the files it includes: { reqs, limits, urls, unread }. `text`: what the file will hold, when
  *  that is known and isn't on the disk yet. Each file is read once, so one that includes itself ends there. `got.top`: a folder no
  *  include may lead out of, for a caller nobody asked to install anything: a line of any other file isn't a package name. */
 export function readReqs(file, text, got = { reqs: [], limits: [], urls: [], unread: [], seen: new Set() }, depth = 0, limit = false) {
-  const name = file.replace(/^.*[\\/]/, '');
+  const base = file.replace(/^.*[\\/]/, ''), name = plainPath(base) || 'an included file';
   if (got.seen.has(real(file))) return got;
-  if (got.seen.size >= FILES_MAX || depth > DEPTH_MAX) { got.unread.push(name); return got; }
+  const lose = (n = name) => { got.unread.push(n); (got.lost ??= []).push(n); return got; };
+  if (got.seen.size >= FILES_MAX || depth > DEPTH_MAX) return lose();
   got.seen.add(real(file));
   const body = text ?? readPlain(file);
   // Not there: pip stops at that itself. Not plain text (PowerShell writes UTF-16): asked about.
-  if (body === undefined) { if (depth) got.unread.push(name); return got; }
-  if (body === null || body.includes('\0') || body.includes('\uFFFD')) { got.unread.push(name); return got; }
-  if (isToml(file)) { const list = tomlReqs(body, { project: true }); if (list) got.reqs.push(...list.map((t) => ({ t, file: name }))); else got.unread.push(name); return got; }
+  if (body === undefined) return depth ? lose() : got;
+  if (body === null || body.includes('\0') || body.includes('\uFFFD')) return lose();
+  if (isToml(file)) { const list = tomlReqs(body, { project: true }); if (list) got.reqs.push(...list.map((t) => ({ t, file: name, path: file }))); else lose(); return got; }
   for (const raw of body.replace(/^\uFEFF/, '').replace(/\\\r?\n/g, '').split(/\r?\n/)) {
     // One space for any run of them: what reads a line below goes back over a long run once for each space in it.
     const line = raw.replace(/\s+/g, ' ').replace(/(?:^|\s)#.*$/, '').trim();
     if (!line) continue;
     const o = /^(--?[A-Za-z][\w-]*)(?:\s*=\s*|\s+|$)(.*)$/.exec(line.replace(/^(-[rcief])(?=[^\s=])/, '$1 '));
-    if (!line.startsWith('-')) { (limit ? got.limits : got.reqs).push({ t: line.replace(/\s+--?[a-z][\s\S]*$/i, ''), file: name }); continue; }
+    if (!line.startsWith('-')) { (limit ? got.limits : got.reqs).push({ t: line.replace(/\s+--?[a-z][\s\S]*$/i, ''), file: name, path: file }); continue; }
     const v = (o?.[2] ?? '').trim().replace(/^(['"])(.*)\1$/, '$2');
     if (/^(?:-r|--requirement|-c|--constraint)$/.test(o?.[1])) {
-      if (/^\w+:\/\//.test(v) || /\$\{/.test(v)) got.unread.push(v); else if (got.top && !inProject(resolve(dirname(file), v), got.top)) got.unread.push('a file outside the project'); else readReqs(resolve(dirname(file), v), undefined, got, depth + 1, limit || /^(?:-c|--constraint)$/.test(o[1]));
+      if (/^\w+:\/\//.test(v) || /\$\{/.test(v)) lose(plainSource(v) || 'a list from a web address'); else if (got.top && !inProject(resolve(dirname(file), v), got.top)) lose('a file outside the project'); else readReqs(resolve(dirname(file), v), undefined, got, depth + 1, limit || /^(?:-c|--constraint)$/.test(o[1]));
     } else if (/^(?:-i|--index-url|--extra-index-url|--pypi-url)$/.test(o?.[1])) got.urls.push(indexSays(v));
     else if (/^(?:-f|--find-links|--no-index)$/.test(o?.[1])) got.urls.push('private');
-    else if (!/^(?:-e|--(?:editable|pre|trusted-host|prefer-binary|no-binary|only-binary|require-hashes|use-feature))$/.test(o?.[1])) got.unread.push(line.slice(0, 40));
+    else if (/^(?:-e|--editable)$/.test(o?.[1])) got.edits?.push(v);
+    else if (!/^(?:--(?:pre|trusted-host|prefer-binary|no-binary|only-binary|require-hashes|use-feature))$/.test(o?.[1])) got.unread.push(/^--?[a-z][a-z-]{0,24}$/.test(o?.[1]) ? `the option ${o[1]}` : "a line that isn't a package");
   }
   return got;
 }
@@ -249,7 +264,7 @@ export function pyCall(tool, args, verb) {
   let from = null, prog = null, local = false, env = verb === 'inject';
   /** One package a tool needs. `at`: where `name@1.2` and `name@latest` are versions; anywhere else uv reads what follows the @ as a file. */
   const need = (text, at) => {
-    const t = at ? text.replace(/@latest$/, '') : text, r = !at && t.length <= 500 && /^[\w.-]+\s*(?:\[[^\]]*\])?\s*@\s*(?:\d|latest$)/.test(t) ? null : parseReq(t);
+    const t = at ? text.replace(/@latest$/, '') : text, r = !at && t.length <= 500 && /^[\w.-]+\s{0,9}(?:\[[^\]]{0,500}\])?\s{0,9}@\s*(?:\d|latest$)/.test(t) ? null : parseReq(t);
     if (!r) out.unread.push(cut(text)); else if (r.remote) out.remote.push(text); else if (r.name) out.specs.push({ ...r, raw: text, ...(t === text ? {} : { text: t }) });
   };
   const known = [...VALUES, ...BARES];
@@ -344,7 +359,7 @@ export function specsOf(reqs, limits = []) {
   const specs = [], unread = [];
   for (const x of reqs) {
     const r = parseReq(x.t);
-    if (!r) unread.push(cut(x.t)); else if (r.name) specs.push({ ...r, raw: x.raw ?? x.t, file: x.file });
+    if (!r) unread.push(x.file ? plainSource(x.t) || "a line that isn't a package" : cut(x.t)); else if (r.name) specs.push({ ...r, raw: x.raw ?? x.t, file: x.file });
   }
   // A constraint names no package to install: it narrows the ones that are.
   return { specs: specs.map((s) => (caps.has(s.name) && !pinned(s.spec) ? { ...s, spec: [...s.spec, ...caps.get(s.name)] } : s)), unread };

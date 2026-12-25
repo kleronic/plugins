@@ -110,14 +110,14 @@ function otherFlag(pm, raw) {
 // ---------- package arguments ----------
 
 /** The public npm registry and the public mirrors that only copy it (npmmirror, formerly taobao): a name resolved
- *  from one of them is on public npm too, so its project still gets advisories (review M5). A corporate proxy or
+ *  from one of them is on public npm too, so its project still gets advisories. A corporate proxy or
  *  Artifactory remote can also hold private packages, so it never counts as public. */
 export const PUBLIC_NPM = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com|npmmirror\.com|npm\.taobao\.org)\/?$/;
 
 const TAGS = /^(?:latest|next|canary|beta|alpha|rc)$/;
 /** One package argument as a spec to check, or null when it isn't a public registry package: a path, URL, tarball, or a
  *  spec with a protocol after the name (workspace:, git, file, link). An alias (`react@npm:other@1`) installs the package
- *  after `npm:`, so that one is checked (review, 18 Dec); `react@npm:19.0.0`, as yarn writes it, is react itself. */
+ *  after `npm:`, so that one is checked; `react@npm:19.0.0`, as yarn writes it, is react itself. */
 export function specOf(tok, yarn = false) {
   const alias = /^((?:@[^/@\s]+\/)?[^@\s/]+)@npm:(.*)$/.exec(tok);
   if (alias) {

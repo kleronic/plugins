@@ -33,7 +33,14 @@ export const PUBLIC_PACKAGES = words(`react react-dom next typescript vite vites
   @prisma/client @next/mdx @angular/core @angular/cli @opentelemetry/api @graphql-codegen/cli @octokit/rest`);
 
 let tracked;
-export const isPublicName = (name) => {
-  tracked ??= JSON.parse(readFileSync(new URL('./choices.json', import.meta.url), 'utf8'));
-  return Object.hasOwn(tracked, name) || PUBLIC_PACKAGES.has(name);
-};
+const choices = () => (tracked ??= JSON.parse(readFileSync(new URL('./choices.json', import.meta.url), 'utf8')));
+export const isPublicName = (name) => Object.hasOwn(choices(), name) || PUBLIC_PACKAGES.has(name);
+let best;
+/** Whether it is one of the most downloaded packages of npm, or with `py` of PyPI (best-known.txt, scripts/plugin/best-known.mjs). Asked only
+ *  where a name may be private, and only of what may be looked up: never what a typo is held against. */
+export function isBestKnown(name, py = false) {
+  best ??= readFileSync(new URL('./best-known.txt', import.meta.url), 'utf8').replace(/\r\n/g, '\n').split('[pypi]');
+  return !/[\s[#]/.test(name) && best[py ? 1 : 0].includes(`\n${name}\n`);
+}
+/** All of them: where the right spelling of a mistyped name is looked for first. */
+export const publicNames = () => [...new Set([...Object.keys(choices()), ...PUBLIC_PACKAGES])];

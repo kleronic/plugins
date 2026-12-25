@@ -4,8 +4,9 @@
 // that can't be followed (sudo, a script run first): only names on the well-known list are looked up, and the rest are asked about.
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
+import { isBestKnown } from './public-names.mjs';
 import { isKnownPy } from './pypi-names.mjs';
-import { parseReq, pyName, readReqs, SPECS_MAX, specsOf, tomlReqs, tomlSays, whichIndex } from './python.mjs';
+import { notAList, parseReq, pyName, readReqs, SPECS_MAX, specsOf, tomlReqs, tomlSays, whichIndex } from './python.mjs';
 import { readPlain } from './safe.mjs';
 
 /** What a command's own pip or uv step installs, with the files it reads. `r` is shell.mjs's entry, `at` a function from its paths to
@@ -41,8 +42,10 @@ export function pyFromEdit({ file, before, after, top }) {
     const had = new Set(was.map(key));
     return { ...g, reqs: now.filter((t) => !had.has(key(t))).map((t) => ({ t, file: g.name })), urls: [says.says], skip: says.elsewhere };
   }
-  const none = () => ({ reqs: [], limits: [], urls: [], unread: [], seen: new Set(), top }), was = readReqs(file, before, none()), now = readReqs(file, after, none()), had = new Set(was.reqs.map((x) => key(x.t)));
-  return { ...g, reqs: now.reqs.filter((x) => !had.has(key(x.t))), caps: now.limits, urls: now.urls, unread: now.unread.filter((x) => !was.unread.includes(x)) };
+  // Words, and no list: pip stops at it by itself.
+  if (notAList(after)) return null;
+  const none = () => ({ reqs: [], limits: [], urls: [], unread: [], edits: [], seen: new Set(), top }), was = readReqs(file, before, none()), now = readReqs(file, after, none()), had = new Set(was.reqs.map((x) => key(x.t)));
+  return { ...g, reqs: now.reqs.filter((x) => !had.has(key(x.t))), caps: now.limits, edits: now.edits, lost: now.lost, urls: now.urls, unread: now.unread.filter((x) => !was.unread.includes(x)) };
 }
 
 /** Which of those may be looked up: { specs, withheld: [{ name, why }], unread, remote }. */
@@ -66,7 +69,7 @@ export function pyPlan(groups, opts = {}) {
     if (mine.length > SPECS_MAX) out.unread.push(`${mine.length - SPECS_MAX} more requirements`);
     const python = g.python ?? (g.own ? undefined : where.python); // a tool doesn't run on the project's Python
     for (const s of mine.slice(0, SPECS_MAX)) {
-      if (says === 'unknown' || (g.loose && !isKnownPy(s.name))) out.withheld.push({ name: s.shown, why: says === 'unknown' ? where.why : undefined });
+      if (says === 'unknown' || (g.loose && !isKnownPy(s.name) && !isBestKnown(s.name, true))) out.withheld.push({ name: s.shown, why: says === 'unknown' ? where.why : undefined });
       else out.specs.push({ ...s, pre: g.pre, ...(python ? { python } : {}) });
     }
   }

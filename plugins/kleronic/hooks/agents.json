@@ -1,5 +1,5 @@
 {
-  "about": "Agent signature rules, read by packages/attribution (the history read) and, as a byte-identical copy, by apps/plugin/hooks/history.mjs (the local record). Regexes are JavaScript sources, matched case-insensitively. The first matching coAuthor rule wins for each trailer.",
+  "about": "Agent signature rules, read by the history read and, as a byte-identical copy, by the local record. Regexes are JavaScript sources, matched case-insensitively. The first matching coAuthor rule wins for each trailer.",
   "trailerLine": "^\\s*([A-Za-z][A-Za-z0-9-]{1,40}):\\s*(.+?)\\s*$",
   "coAuthor": [
     { "re": "noreply@anthropic\\.com", "agent": "claude_code", "model": true },

@@ -1,9 +1,10 @@
 // The `kleronic` command (apps/plugin/bin/kleronic; Claude Code puts a plugin's bin/ on the Bash tool's PATH). Node, no
-// dependencies, shared state with the hooks (lib.mjs). docs/design/founder-plugin.md section 1 (sign-in, customisation).
+// dependencies, shared state with the hooks (lib.mjs). Sign-in and customisation.
 //
 // What it sends: `login` sends nothing of the machine's to Kleronic; GitHub's device flow runs through kleronic-mcp, which
 // keys the numeric IDs of the founder's public repos and drops the GitHub token. The first-minutes card and `sources`
-// send the stack as category:vendor pairs, as every consult does. Everything else is local, or the session alone.
+// send the stack as category:vendor pairs, as every consult does. `check` asks npm, PyPI and OSV, and sends Kleronic
+// nothing (check.mjs). Everything else is local, or the session alone.
 import { readJson } from './safe.mjs';
 import { sendsMarkdown } from './sends.mjs';
 import { spawn } from 'node:child_process';
@@ -52,7 +53,7 @@ export function stackOf(cwd) {
   return stackPairs(Object.keys(deps), cwd).sort();
 }
 
-/** Kleronic's own confirm page, as kleronic_connect returns it for a connect or for pooling (apps/mcp/src/confirm.ts). */
+/** Kleronic's own confirm page, as kleronic_connect returns it for a connect or for pooling. */
 export const CONFIRM_LINK = /^https:\/\/(kleronic-mcp\.kleronic\.workers\.dev|mcp\.kleronic\.com)\/confirm\?t=[A-Za-z0-9_-]{43}$/;
 
 /** Opens GitHub's device page or Kleronic's confirm page in the browser where there is one; never a shell, only those URLs. */
@@ -246,7 +247,7 @@ async function del(io, args) {
     else { io.out(`${pad('Kleronic')}couldn't reach Kleronic, so nothing was deleted. Run it again in a minute.`); return 1; }
   }
   const dir = stateDirOf(io.home);
-  // Turning counts off is a choice, not data: deleting everything must not turn them back on (review, 18 Dec).
+  // Turning counts off is a choice, not data: deleting everything must not turn them back on.
   const keepOff = readState(io.home).countsOff === true;
   for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'osv-down.json', 'apps.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   clearOld(dir, Date.now(), true);
@@ -298,6 +299,7 @@ function uninstall(io) {
 }
 
 export const HELP = `kleronic: Kleronic in your coding agent
+  check              what is wrong with this project's packages, now (--all, --json)
   login              sign in with GitHub (read-only): your stack in the record
   logout             sign out
   status             sign-in, quiet mode and moments
@@ -320,7 +322,7 @@ export const HELP = `kleronic: Kleronic in your coding agent
 export async function main(argv, over = {}) {
   const io = {
     url: endpointUrl(), fetch: globalThis.fetch, home: undefined, cwd: process.cwd(), now: () => Date.now(), sleep: sleepMs,
-    out: (s) => process.stdout.write(s + '\n'), open: (u) => openBrowser(u),
+    out: (s) => process.stdout.write(s + '\n'), tty: !!process.stdout.isTTY, wait: (s) => { if (process.stderr.isTTY) process.stderr.write(`\r\u001b[K${s}`); }, open: (u) => openBrowser(u),
     confirm: async (q) => {
       if (!process.stdin.isTTY) return false;
       const { createInterface } = await import('node:readline/promises');
@@ -349,6 +351,7 @@ export async function main(argv, over = {}) {
     case 'connect': case 'disconnect': case 'pool': return sourceCmd(io, cmd, rest);
     case 'app': return appCmd(io, rest);
     case 'credits': return credits(io, rest);
+    case 'check': return import('./check.mjs').then((m) => (over.timed ? m.checkTimed(io, rest, { npx: over.npx }) : m.checkCmd({ ...io, fetch: over.fetch }, rest, { npx: over.npx })));
     case 'fit': return fitCmd(io);
     case 'releases': return releasesCmd(io);
     case 'delete': return del(io, rest);

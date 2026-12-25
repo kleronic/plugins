@@ -2,7 +2,7 @@
 // a turn that changed no package list, so it loads next to nothing. One small file a session in ~/.kleronic: hashes and times only,
 // never a name or a path, and it never leaves the machine.
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { readPlain, real } from './safe.mjs';
@@ -22,7 +22,7 @@ export const NOT_OURS = new Set(`node_modules bower_components venv env virtuale
 /** Folders whose package lists are there to be tried or copied, broken ones included (25 Dec: Poetry's own tests list versions that don't exist). */
 const TRIALS = /^(?:(?:__)?(?:tests?|fixtures?)(?:__)?|testdata|examples?|samples?|templates?)$/i;
 /** A file that lists packages, by its name. The same names as python.mjs's isPyFile, plus package.json. */
-export const LIST = /^(?:package\.json|pyproject\.toml|[\w.-]*requirements[\w.-]*\.(?:txt|in))$/i;
+export const LIST = /^(?:package\.json|pyproject\.toml|[\w.-]*requirements[\w.-]*\.(?:txt|in)|(?:[\w.-]*[._-])?reqs?(?:[._-][\w.-]*)?\.(?:txt|in))$/i;
 
 /** Every package list in the project, down to three folders: paths in a fixed order. */
 export const lists = (top) => around(top).lists;
@@ -45,11 +45,39 @@ export function around(top) {
   }
   return { lists: found.slice(0, LISTS_MAX).sort(), setups, names };
 }
+/** Where tools keep what they built or fetched, beside NOT_OURS. */
+export const KEPT = /^\.(?:git|hg|svn|venv|tox|nox|next|nuxt|output|svelte-kit|turbo|yarn|pnpm-store|cache|vercel|netlify|expo|angular|parcel-cache|pytest_cache|mypy_cache|ruff_cache|eggs)$/;
+/** What was installed, as against built or copied in: a list there is somebody else's. */
+const INSTALLED = /^(?:node_modules|bower_components|site-packages|__pycache__|eggs|wheels|htmlcov)$/, isVenv = (kids) => kids.some((k) => k.name === 'pyvenv.cfg');
+/** Lists of packages of a kind that isn't read here. A setup.cfg is one only where it says what to install. */
+const OTHER = /^(?:Pipfile|setup\.py|environment\.ya?ml|conda\.ya?ml|pixi\.toml|deno\.jsonc?|jsr\.json|bower\.json|Cargo\.toml|go\.mod|Gemfile|composer\.json|pubspec\.yaml|pom\.xml|build\.gradle(?:\.kts)?|Package\.swift|mix\.exs)$/;
+/** Package lists in the project that aren't among `read` (real paths): deeper than `around` goes, past its limits, or in a folder of
+ *  examples or tests, or in build/ or vendor/. { at: some of them, n, more: there may be others, other: lists of a kind it doesn't read }. Counted by name, never opened, and only for a while. */
+export function unopened(top, read, { max = 200, folders = 20_000, ms = 1500 } = {}) {
+  const at = real(top), todo = [at], until = Date.now() + ms, out = { at: [], n: 0, more: false, other: [] };
+  for (let i = 0; i < todo.length; i++) {
+    if (i >= folders || Date.now() > until) { out.more = true; break; }
+    const d = todo[i], pip = /[\\/]requirements$/.test(d);
+    let kids = [];
+    try { kids = readdirSync(d, { withFileTypes: true }); } catch { out.more = true; continue; }
+    if (i && isVenv(kids)) continue;
+    for (const k of kids) {
+      const p = join(d, k.name);
+      if (k.isDirectory()) { if (!INSTALLED.test(k.name) && !KEPT.test(k.name)) todo.push(p); } else if (OTHER.test(k.name) || (k.name === 'setup.cfg' && /^[ \t]*install_requires[ \t]*=/m.test(readPlain(p) ?? 'install_requires='))) out.other.push(p); else if ((LIST.test(k.name) || (pip && /\.(?:txt|in)$/i.test(k.name))) && !read.has(p)) {
+        if (out.n >= max) { out.more = true; return out; }
+        if (out.n++ < 3) out.at.push(p);
+      }
+    }
+  }
+  return out;
+}
 /** One hash of what every package list says: a file only touched, or written again with the same text, changes nothing. */
 export function print(top) {
   const at = real(top);
   let read = 0;
-  return hash(JSON.stringify(lists(top).map((f) => { const t = read < BYTES_MAX ? readPlain(f) ?? '' : ''; read += t.length; return [relative(at, f), hash(t)]; })));
+  // A version kept in a catalog changes there, and no list changes with it.
+  const catalogs = ['pnpm-workspace.yaml', '.yarnrc.yml'].map((f) => join(at, f)).filter((f) => existsSync(f) && (readPlain(f) ?? '').includes('catalog'));
+  return hash(JSON.stringify([...lists(top), ...catalogs].map((f) => { const t = read < BYTES_MAX ? readPlain(f) ?? '' : ''; read += t.length; return [relative(at, f), hash(t)]; })));
 }
 
 const homeOf = (stateDir) => stateDir || process.env.KLERONIC_HOME || join(homedir(), '.kleronic');

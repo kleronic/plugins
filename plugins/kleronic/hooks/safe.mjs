@@ -1,4 +1,4 @@
-// What a cloned repo may not decide: what is read without a limit, and which program runs (22 Dec, the fourth check: a .npmrc
+// What a cloned repo may not decide: what is read without a limit, and which program runs (a .npmrc
 // committed as a link to /dev/zero hung the guard, and a hung guard lets the install through). Every file a project holds is
 // read here and nowhere else (safe.test.ts checks the plugin's source for any other read), and every program the plugin starts is
 // found here, on PATH, outside the project.
@@ -12,6 +12,14 @@ export const CONFIG_MAX = 256 << 10;
 
 /** Files that were there and couldn't be read since the last `refused.clear()`: the guard asks about each, never passes over it. */
 export const refused = new Set();
+
+/** PowerShell's `pip freeze > requirements.txt` writes UTF-16, and pip reads it (25 Dec: a list of 20 packages read as none). npm doesn't
+ *  read a package.json written so. */
+function asText(b, path) {
+  if (b.length < 2 || path.endsWith('.json') || !((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) return b.toString('utf8');
+  const even = b.subarray(2, b.length - (b.length % 2));
+  return (b[0] === 0xff ? even : Buffer.from(even).swap16()).toString('utf16le');
+}
 
 /** A plain file's text: undefined when there is none, null when it can't be read (a device, a pipe, a folder, no permission, over `max`
  *  bytes, a link that leads out of the project or nowhere). A link to a plain file of the same project is read as that file. `own`: one of the person's own settings files, which may be a link to a plain file. Never blocks: a pipe is
@@ -35,11 +43,23 @@ export function readPlain(path, max = MANIFEST_MAX, { own = false, from = path }
     for (let n = 0; ;) {
       const b = Buffer.allocUnsafe(Math.min(max + 1 - n, Math.max(at.size + 1 - n, 65536)));
       const got = readSync(fd, b, 0, b.length, null);
-      if (!got) return Buffer.concat(parts).toString('utf8');
+      if (!got) return asText(Buffer.concat(parts), path);
       parts.push(b.subarray(0, got));
       if ((n += got) > max) return no();
     }
   } catch (e) { return e?.code === 'ENOENT' || e?.code === 'ENOTDIR' ? undefined : no(); } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* closed */ } }
+}
+/** What a file beside the lists is, before it is read: 'none' (gone, or no plain file), 'binary', 'big' (over `max` bytes) or 'small'. */
+export function kindOf(path, max = CONFIG_MAX) {
+  let fd;
+  try {
+    const at = statSync(path);
+    if (!at.isFile()) return 'none';
+    if (at.size <= max) return 'small';
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const b = Buffer.alloc(4096), n = readSync(fd, b, 0, b.length, 0);
+    return b.subarray(0, n).includes(0) ? 'binary' : 'big';
+  } catch { return 'none'; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* closed */ } }
 }
 /** Whether a text is made of more parts than any real lockfile: 32 MB of `{},` is ten million objects and gigabytes of memory. */
 export function crowded(text, max = 3_000_000) {

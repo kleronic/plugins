@@ -1,4 +1,4 @@
-// The local record (docs/plans/founder-v1.md, package F1; decision 2). The founder's own agent mix, how each agent's
+// The local record. The founder's own agent mix, how each agent's
 // package changes held up, and a release ledger, worked out on this machine from local git and never sent anywhere.
 //
 // What it reads: `git log` (hashes, parents, dates, author and committer emails and names, messages), the manifests at
@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { program } from './safe.mjs';
 
-// ---------- attribution: the history read's rules (packages/attribution), from a byte-identical agents.json ----------
+// ---------- attribution: the history read's rules, in agents.json ----------
 
 const RULES = JSON.parse(readFileSync(new URL('./agents.json', import.meta.url), 'utf8'));
 const rx = (s) => new RegExp(s, 'i');
@@ -25,7 +25,7 @@ const BOT_EMAIL = rx(RULES.botEmail);
 const TRAILER = new RegExp(RULES.trailerLine);
 const BUILDERS = new Set(RULES.builders);
 const NOT_AGENTS = new Set(RULES.notAgents);
-// The co-author trailer key, spelled in parts: the release's AI-watermark scan (apps/plugin/test/release.test.ts)
+// The co-author trailer key, spelled in parts: the release's AI-watermark scan
 // rejects the literal anywhere in the shipped plugin, and this is a parser constant, not a watermark.
 const CO_KEY = ['co', 'authored', 'by'].join('-');
 const botAgent = (login) => (login && RULES.bots[String(login).toLowerCase()]) || null;
@@ -36,7 +36,7 @@ const branchAgent = (ref) => {
   return null;
 };
 
-/** The same decision as packages/attribution classifyCommit (parity test: apps/plugin/test/local-record.test.ts), minus
+/** The same decision as the history read makes (a test holds the two together), minus
  *  the model, which the local record doesn't show. Returns enums only. */
 export function classifyCommit(c) {
   const signals = [];
@@ -75,13 +75,13 @@ export function classifyCommit(c) {
 export const agentKey = (c) => { const a = classifyCommit(c).agent; return a === 'human' ? 'unsigned' : a; };
 export const label = (a) => RULES.labels[a] ?? RULES.labels.other;
 
-// ---------- manifests: package names and specs, the history read's fields (packages/manifests parseManifestSpecs) ----------
+// ---------- manifests: package names and specs, the history read's fields ----------
 
 const normPypi = (n) => n.trim().toLowerCase().replace(/[-_.]+/g, '-');
 const isReq = (base) => /^requirements([-_.][\w.-]+)?\.txt$/.test(base);
 export const MANIFEST_NAMES = ['package.json', 'pyproject.toml', 'requirements.txt'];
 const isManifest = (p) => { const b = p.split('/').pop(); return b === 'package.json' || b === 'pyproject.toml' || isReq(b); };
-// The history read's reach (packages/panel/src/history.ts headManifests): root, one folder down, and one folder inside
+// The history read's reach: root, one folder down, and one folder inside
 // apps, packages and services; never vendored, example, test or docs folders; at most 10 paths.
 const SKIP_DIR = /^(node_modules|vendor|examples?|samples?|tests?|__tests__|docs?|fixtures?|templates?|demo|e2e|third[_-]?party)$|^\./i;
 export const MAX_PATHS = 10;
@@ -114,7 +114,7 @@ export function parseSpecs(path, text) {
       const sec = new Map();
       let cur = '';
       for (const raw of text.split(/\r?\n/)) {
-        const line = raw.replace(/\s+#.*$/, '');
+        const line = raw.replace(/\s#.*$/, '').trimEnd();
         const m = /^\s*\[([^\]]+)\]\s*$/.exec(line);
         if (m) { cur = m[1].trim(); continue; }
         sec.set(cur, [...(sec.get(cur) ?? []), line]);
@@ -258,7 +258,7 @@ export async function readRecord(dir, { now = Date.now(), pre } = {}) {
   const stateAt = (oid) => { const s = new Map(); if (oid) for (const path of p.paths) s.set(path, parseSpecs(path, texts.get(`${oid}:${path}`) ?? null)); return s; };
   const union = (s) => { const u = new Map(); for (const m of s.values()) for (const [n, v] of m) u.set(n, u.has(n) ? `${u.get(n)}|${v}` : v); return u; };
 
-  // Package timelines in commit order, the history read's way (packages/panel/src/history.ts reduceHistory): a package
+  // Package timelines in commit order, the history read's way: a package
   // is present while any manifest at HEAD's paths declares it. A manifest's first version in the window is its baseline
   // (a scaffold or a move), not adds.
   const agents = {};

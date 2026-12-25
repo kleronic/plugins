@@ -14,7 +14,7 @@ import { CONFIG_MAX, readPlain, real } from './safe.mjs';
 const FILES_MAX = 6000, SOURCES_MAX = 800, SOURCE_MAX = 512 << 10;
 /** Source that isn't the app: a package only a test or an example needs is often left to the reader, or comes with the test runner. */
 const ASIDE = /(?:^|[\\/])(?:tests?|__tests__|testdata|__mocks__|mocks?|spec|specs|e2e|cypress|playwright|fixtures?|__fixtures__|examples?|samples?|demos?|docs?|templates?|scaffold|stubs?|notebooks?|scripts?|tools?|bench(?:marks?)?|migrations|public|static|assets|(?:__)?generated(?:__)?|gen|playgrounds?|sandbox|supabase|functions)[\\/]/i;
-const JS = /\.(?:[cm]?[jt]s|[jt]sx)$/, NOT_APP = /(?:\.d\.[cm]?ts|\.(?:test|spec|stories|story|config|setup|mock|min|bundle)\.[cm]?[jt]sx?)$|(?:^|[\\/])(?:conftest|setup|noxfile|tasks|fabfile|test_[^\\/]*|[^\\/]*_test)\.py$/;
+const JS = /\.(?:[cm]?[jt]s|[jt]sx|vue|svelte|astro)$/, PAGE = /\.(?:vue|svelte|astro)$/, NOT_APP = /(?:\.d\.[cm]?ts|\.(?:test|spec|stories|story|config|setup|mock|min|bundle)\.[cm]?[jt]sx?)$|(?:^|[\\/])(?:conftest|setup|noxfile|tasks|fabfile|test_[^\\/]*|[^\\/]*_test)\.py$/;
 
 /** Every file and folder name of the project, or null when there are too many to look through: then nothing can be said for sure. */
 export function sources(top, ms = 700) {
@@ -34,6 +34,10 @@ export function sources(top, ms = 700) {
   }
   return { top: at, files, names, until };
 }
+/** Folders that say themselves they are a copy, not the app: `old`, `src-backup`, `app copy`. An archive, a reference or something legacy
+ *  only at the top of the project: deeper it may be a page of the site (`app/archive`), as `src/copy` holds a site's words. */
+const COPY = /(?:^|[-_. ])(?:old|bak|backups?|deprecated)(?:$|[-_. \d])|[-_. ]cop(?:y|ies)(?:$|[-_. \d(])|^cop(?:y|ies)[-_ ]of\b/i, ASIDE_AT_TOP = /(?:^|[-_. ])(?:archived?|archives|references?|legacy)(?:$|[-_. \d])/i;
+export const isCopy = (top, f) => relative(top, dirname(f)).split(sep).some((d, i) => COPY.test(d) || (i === 0 && ASIDE_AT_TOP.test(d)));
 const ours = (s, f) => { const r = relative(s.top, f); return !NOT_APP.test(f) && !ASIDE.test(r.includes(sep) ? r : ''); };
 
 // ---------- JavaScript and TypeScript ----------
@@ -95,6 +99,31 @@ export function jsImports(text) {
   for (const t of types) out.delete(t);
   return out;
 }
+/** The code of a .vue, .svelte or .astro file: its script parts and, in Astro, what stands between the two lines of dashes at the top. What
+ *  is commented out of the page is left out. Goes through the text once. */
+export function scriptsIn(text, file) {
+  const out = [];
+  let rest = text.replace(/^\uFEFF/, '');
+  if (/\.astro$/.test(file)) {
+    const m = /^\s{0,200}---[ \t]{0,20}\r?\n/.exec(rest), end = m ? rest.indexOf('\n---', m[0].length - 1) : -1;
+    if (m && end < 0) return '';
+    if (m) { out.push(rest.slice(m[0].length, end)); rest = rest.slice(end + 4); }
+  }
+  const low = rest.toLowerCase();
+  for (let at = 0; ;) {
+    const s = low.indexOf('<script', at), c = low.indexOf('<!--', at);
+    if (s < 0) break;
+    if (c >= 0 && c < s) { const e = low.indexOf('-->', c); if (e < 0) break; at = e + 3; continue; }
+    const open = low.indexOf('>', s), end = low.indexOf('</script', open);
+    if (open < 0 || end < 0) break;
+    const tag = low.slice(s, open).slice(0, 1000);
+    if (/^<script(?:\s|$)/.test(tag) && !/\s(?:src|is:inline)\b/.test(tag) && !/\btype\s*=\s*(?!["']?(?:module|text\/(?:java|type)script|application\/javascript))/.test(tag)) out.push(rest.slice(open + 1, end));
+    at = end + 8;
+  }
+  return out.join('\n;\n');
+}
+/** Each script by itself: one that can't be read says nothing of the others. */
+const pageImports = (text, f) => new Set(scriptsIn(text, f).split('\n;\n').flatMap((x) => [...jsImports(x)]));
 const BUILTIN = new Set([...builtinModules, 'test', 'sqlite', 'sea', 'bun']);
 /** The package a specifier names, or null for a file, an alias or something the runtime has. */
 export function packageOf(spec) {
@@ -130,7 +159,7 @@ function aliases(s) {
 const inCloud = (s) => ['serverless', 'samconfig', 'template', 'cdk', 'sst.config', 'chalicelib', 'zappa_settings'].some((x) => s.names.has(x));
 
 /** Well-known packages the source imports: [{ name, file, dir }], `dir` the nearest folder with a package.json. */
-export function jsUsed(s) {
+export function jsUsed(s, skip = () => false) {
   const lists = new Set(s.files.filter((f) => basename(f) === 'package.json').map(dirname)), out = new Map(), declared = new Set(), found = [];
   // A folder that is Deno's has its own way to name packages.
   const deno = new Set(s.files.filter((f) => /^deno\.(?:jsonc?|lock)$/.test(basename(f))).map(dirname));
@@ -146,7 +175,7 @@ export function jsUsed(s) {
     for (const m of text.matchAll(/^[ \t]*declare\s+module\s+['"]([^'"\n]+)['"]/gm)) declared.add(m[1]);
     cloud ||= /\bexports\.handler\b|\bexport\s+(?:const|(?:async\s+)?function)\s+handler\b/.test(text);
     const dir = own && nearest(f);
-    if (dir) for (const spec of jsImports(text)) found.push({ spec, file: f, dir });
+    if (dir && !skip(f)) for (const spec of PAGE.test(f) ? pageImports(text, f) : jsImports(text)) found.push({ spec, file: f, dir });
   }
   let alias;
   for (const { spec, file, dir } of found) {
@@ -231,13 +260,15 @@ function plainImage(text) {
 const installsIn = (l) => { const at = l.search(/\b(?:pip3?|uv|pipx|poetry|conda|mamba|apt(?:-get)?|apk|brew)\b/); return (at >= 0 && /\b(?:install|add|with|tool)\b/.test(l.slice(at))) || /\buvx\b/.test(l); };
 
 /** Python packages the source imports or a start line runs: [{ name (the package), any (all that would do), file, how, dir }]. */
-export function pyUsed(s, lists) {
+/** What Streamlit needs itself. It is left out of many lists, as its own cloud has it (above), and these then come with it. */
+const WITH_STREAMLIT = new Set(['altair', 'gitpython', 'numpy', 'packaging', 'pandas', 'pillow', 'protobuf', 'pyarrow', 'requests', 'tenacity', 'toml', 'tornado', 'watchdog']);
+export function pyUsed(s, lists, skip = () => false) {
   const home = (f) => (/[\\/]requirements$/.test(dirname(f)) ? dirname(dirname(f)) : dirname(f)), dirs = new Set(lists.map(home)), out = new Map();
   if (!dirs.size || s.files.some((f) => OTHER_LIST.test(basename(f)))) return [];
   // A folder with a list nobody read, or with a list of another kind, answers for its own files.
   const known = new Set(lists), apart = new Set(s.files.filter((f) => /^(?:setup\.(?:py|cfg)|Pipfile)$/.test(basename(f)) || (LIST.test(basename(f)) && basename(f) !== 'package.json' && !known.has(f))).map(home));
   const nearest = (f) => { for (let d = dirname(f); d.startsWith(s.top); d = dirname(d)) if (apart.has(d)) return null; else if (dirs.has(d)) return d; return null; };
-  let n = 0, installed = '', cloud = inCloud(s);
+  let n = 0, installed = '', cloud = inCloud(s), lit = false;
   const add = (any, f, how, module) => { const dir = nearest(f); if (dir && !out.has(any[0])) out.set(any[0], { name: any[0], any, file: relative(s.top, f).split(sep).join('/'), how, dir, module }); };
   const read = s.files.filter((f) => (STARTS.test(basename(f)) || INSTALLS.test(basename(f)) || /Dockerfile/i.test(basename(f))) && !ASIDE.test(relative(s.top, f).replace(/^(?:.*[\\/])?(?:scripts?|tools?)[\\/]/, '')));
   if (read.length > 60) return [];
@@ -255,18 +286,20 @@ export function pyUsed(s, lists) {
     for (const l of text.split(/\r?\n/)) { const server = serverIn(l); if (server && !(/^README/i.test(basename(f)) && /^(?:gunicorn|waitress)$/.test(server))) add([server], f, 'start'); }
   }
   for (const f of s.files) {
-    if (!f.endsWith('.py') || !ours(s, f)) continue;
+    if (!f.endsWith('.py') || !ours(s, f) || skip(f)) continue;
     if (++n > SOURCES_MAX || Date.now() > s.until) return [];
     const text = readPlain(f, SOURCE_MAX);
     if (typeof text !== 'string') continue;
     cloud ||= /^(?:async )?def \w*handler\(\s*_?event\b/m.test(text);
     // Google's functions run on Flask without anyone listing it.
     const google = /\bfunctions_framework\b/.test(text);
-    for (const m of pyImports(text)) if (Object.hasOwn(MODULES, m) && !s.names.has(m) && !(google && m === 'flask')) add(MODULES[m], f, 'import', m);
+    const mods = [...pyImports(text)];
+    lit ||= mods.includes('streamlit');
+    for (const m of mods) if (Object.hasOwn(MODULES, m) && !s.names.has(m) && !(google && m === 'flask')) add(MODULES[m], f, 'import', m);
   }
   installed = installed.replace(/_/g, '-');
   // `python3-opencv` from the system's own packages is cv2 all the same.
   const system = [...installed.matchAll(/\bpython3?-([a-z0-9-]{2,40})/g)].map((m) => m[1]);
-  return [...out.values()].filter((x) => !(cloud && x.name === 'boto3') && !x.any.some((d) => new RegExp(`(?<![\\w-])${d}(?![\\w-])`).test(installed) || system.some((y) => d.includes(y) || y === x.module?.toLowerCase())))
+  return [...out.values()].filter((x) => !(cloud && x.name === 'boto3') && !(lit && WITH_STREAMLIT.has(x.name)) && !x.any.some((d) => new RegExp(`(?<![\\w-])${d}(?![\\w-])`).test(installed) || system.some((y) => d.includes(y) || y === x.module?.toLowerCase())))
     .map(({ module, ...x }) => x);
 }

@@ -14,6 +14,7 @@ export function isPip(name: string): boolean;
 export function isPython(name: string): boolean;
 export function isPyTool(name: string): boolean;
 export function isPyFile(path: string): boolean;
+export function notAList(text: string): boolean;
 export function parseReq(text: string): Req | { path: string } | { remote: string } | null;
 export function indexSays(value: unknown): Says;
 export function pipConfSays(text: string): Says;

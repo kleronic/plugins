@@ -55,3 +55,7 @@ xgboost xlrd xlsxwriter xlwt xmltodict yapf yarl yfinance yt-dlp zeep zipp zstan
 
 export const isKnownPy = (name) => NAMES.has(name);
 export const knownPy = () => [...NAMES];
+/** Of those, the ones their makers have left or renamed (what each one's PyPI page said on 25 Dec 2026): never suggested to anyone. PyPI has no
+ *  mark for it that a small request could read. */
+const RETIRED = new Set('aioredis bleach fuzzywuzzy google-auth-httplib2 google-generativeai mkdocs-material motor passlib paypalrestsdk pinecone-client pynvml pypdf2 pyppeteer svgwrite terraform-local'.split(' '));
+export const suggestedPy = () => [...NAMES].filter((n) => !RETIRED.has(n));

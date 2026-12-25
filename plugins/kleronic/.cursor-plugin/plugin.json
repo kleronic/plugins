@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.26",
+  "version": "0.2.27",
   "description": "Kleronic advisor: install guard, session card, and what the public repos coding agents work on use and kept. Read-only; never writes to your accounts.",
   "author": { "name": "Kleronic" },
   "homepage": "https://mcp.kleronic.com/install",

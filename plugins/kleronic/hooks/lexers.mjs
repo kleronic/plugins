@@ -102,7 +102,7 @@ export function commands(src, ids = { n: 0 }, base = []) {
         // A pattern list: everything up to `)`, unless the statement ends here.
         const esac = /^(?:\s|#[^\n]*\n)*esac(?![\w-])/.exec(s.slice(i));
         if (esac) { i += esac[0].length; cases.pop(); continue; }
-        const pat = /^(?:\s|#[^\n]*\n)*\(?(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^)'"\\])*\)/.exec(s.slice(i));
+        const pat = /^(?:\s|#[^\n]*\n)*\(?(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^)'"\\])*\)/.exec(s.slice(i, i + 2000));
         if (!pat) return false;
         i += pat[0].length; cases[cases.length - 1] = false;
         continue;

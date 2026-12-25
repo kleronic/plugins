@@ -4,9 +4,23 @@
 
 Free. Read-only: it never writes to your accounts or repos.
 
+## See what your agent left behind
+
+In your project's folder:
+
+```
+npx github:kleronic/plugins
+```
+
+It reads your npm and Python package lists and tells you, in seconds, what's wrong and how to fix it: packages that don't exist, versions nobody published, malware, known security holes, npm packages your lists name that can't be installed together, a `package-lock.json` that is behind `package.json`, and packages your code uses that no list has.
+
+It changes no file and needs no account. Package names and versions go to npm, PyPI and OSV, the open list of security holes. Nothing goes to Kleronic.
+
+What it can't see: problems in the packages your packages bring in, code nobody has reported yet, and names that may be private to you, which it leaves alone. The first line says how many packages it checked, and how many it left alone. What it left alone is under "Not checked", with the reason, and package lists it didn't open (in deep folders, or folders of examples and tests) are counted under "Not opened". You need Node 18 or newer, and git.
+
 ## Install
 
-In Claude Code:
+To have it happen by itself, in Claude Code:
 
 ```
 /plugin marketplace add kleronic/plugins
@@ -25,7 +39,7 @@ Made-up names, malware, and versions with a known High or Critical hole, on npm 
 
 <img src="assets/done.jpg" alt="Agent: Done. Your PDF API is ready to run. Not yet: uvicorn is what starts the app in Procfile, but no requirements list has it. Add uvicorn." width="750">
 
-When a turn changes your packages, Kleronic reads the finished lists once: what's missing, what's still flawed, what npm will refuse to install together. Your agent fixes it before it hands over. Claude Code only for now.
+When a turn changes your packages, Kleronic reads the finished lists once: what's missing, what's still flawed, which of the packages they name npm will refuse to install together. Your agent fixes it before it hands over. Claude Code only for now.
 
 ## And two things it knows
 
@@ -39,20 +53,34 @@ The companies that make developer tools are meant to pay, for counts of what age
 ## The small print, all of it
 
 <details>
+<summary><b>The one command</b></summary>
+
+`npx github:kleronic/plugins` runs the check below on the project you are in, old problems included. `npx` comes with Node (18 or newer) and fetches this repo with git, so you need both. It asks before it fetches, and keeps its copy in npm's own cache, not in your project.
+
+`--all` shows everything it found, `--json` is for a program or an agent. Exit code 0 is nothing to fix in the packages it checked, 1 something to fix, 2 it couldn't do its job: npm, PyPI or OSV didn't answer, a list couldn't be read, there is no list here, an option is wrong, or it didn't finish in 45 seconds. Packages it leaves alone, such as names that may be private to you, don't change the code: the first line counts them. In `--json`, `"complete"` is true only when nothing was left alone, unread or unopened (a Pipfile, a `setup.py` or a list in `build/` or `vendor/` counts), and `"incompleteWhy"` says what was. A version kept in a catalog (pnpm, yarn, bun) and an `npm:` alias are checked like any other. The version it checks is the one in your lockfile, also when an override set it, and where the lockfile holds two versions of a package you list, both; with an override and no lockfile, the package is left alone. For a package you patched, it tells you to carry the patch over to the safe version and gives no command that would drop it. With the plugin installed, `kleronic check` is the same thing.
+
+</details>
+
+<details>
 <summary><b>What the guard checks, and what it can't</b></summary>
 
 Before your agent runs an install (npm, pnpm, yarn, bun, npx and the like, and `pip install`, `uv add`, `uv pip install`, `uvx`, `uv tool run`, `uv tool install` and pipx's `install`, `run` and `inject` for Python, written for bash, cmd or PowerShell) or edits a `package.json`, a requirements file or a `pyproject.toml`, the guard checks the packages it adds against npm or PyPI, and OSV. With a private registry, packages Kleronic doesn't know aren't checked: a name is looked up only when npm says this install asks the public registry, or it is one of the exact names known to be public (see "Everything it sends", below).
 
 | | Claude Code | Codex |
 | --- | --- | --- |
-| Malware, a name public npm or PyPI doesn't have, a High or Critical advisory with a safe version | Blocked, with what to run instead | Blocked, with what to run instead |
+| Malware, a High or Critical advisory with a safe version, or an install of a name public npm or PyPI doesn't have | Blocked, with what to run instead where there is one | Blocked, with what to run instead where there is one |
+| The same missing name run with `npx`, or written into a `package.json` | Blocked when it looks like a slip for a well-known package. Any other passes: npm refuses it, and one in a `package.json` is also caught by the check before "done" | Blocked when it looks like a slip for a well-known package; any other passes, and npm refuses it |
 | Something it can't check: a URL, a name written as a variable or a range (`pkg{1..3}`), no safe version, an advisory with no severity, npm, PyPI or OSV not answering, a project file that isn't a plain file or is too big to read, a check that can't start or doesn't finish in time | You are asked first | Codex plugins can't ask: it says what wasn't checked, and the command goes ahead |
 | A package your private registry serves | Not checked; nothing is said | Not checked; nothing is said |
-| A name whose registry can't be told | It isn't sent, and you are asked, each time (for npm, until it is in your package.json) | It isn't sent; Codex says so, and the command goes ahead |
+| A name that may be private, as your project also installs from another registry or which one can't be told | It isn't sent, and you are asked, each time (for npm, until it is in your package.json) | It isn't sent; Codex says so, and the command goes ahead |
 | Edits to `package.json`, `requirements*.txt` and `pyproject.toml` | Checked before they are written | Checked when made with Codex's patch tool |
 | Before it works | Nothing to do | Codex asks you to trust the plugin's hooks; until you do, none of this runs |
 
-It doesn't see inside a script file, `make`, `npm run`, a container or a remote machine, and it doesn't cover cargo or other languages. For Python it doesn't check Poetry (its commands or its own tables in `pyproject.toml`), `uv sync`, `uv tool upgrade`, `pipx upgrade`, Conda, or what a project's own folder brings in (`pip install .`), and the session card doesn't read Python projects yet. A `package.json` changed some other way is checked at the next plain `npm install` in its folder, if the project has a lockfile: the packages the lockfile doesn't have, or has at a version outside the range asked for. That check doesn't read the other packages of a workspace. Gemini CLI and other MCP clients have no guard: there your agent asks Kleronic to check packages.
+An edit to a shared version list itself (the catalogs in `pnpm-workspace.yaml` or `.yarnrc.yml`) isn't stopped as it is written: in Claude Code, the check before "done" reads it.
+
+It doesn't see inside a script file, `make`, `npm run`, a container or a remote machine, and it doesn't cover cargo or other languages. For Python it doesn't check Poetry (its commands or its own tables in `pyproject.toml`), `uv sync`, `uv tool upgrade`, `pipx upgrade`, Conda, or what a project's own folder brings in (`pip install .`), and the session card doesn't read Python projects yet. A name that may be private is held back when a setting names another registry. Your package manager's own settings (in the folder, the ones above it and your home folder) count everywhere. A lockfile whose packages came from another registry, a script in `package.json`, and any small text file (up to 256 KB) beside your lists, above them, or in a setup folder (`.github`, `.circleci`, `docker`, `scripts`, `bin` and the like, and most whose name starts with a dot, but not an editor's or a build's, such as `.vscode` or `.next`), but for source code, prose, lockfiles and `.env` files, count for edits to a list, the session card, the check before "done" and the one command. They don't count for an install command: npm or pip itself asks its registry for that name a second later, so the guard asks too, and if public npm or PyPI doesn't have it, says it may be a private one of yours. It can't see a registry that is only set somewhere else: in your CI provider's own settings, by a program that isn't one of those files (a Node or Python script, Ansible, Terraform, Nix), in a folder with another name, in another repo or on a machine that isn't this one. It doesn't read JFrog CLI's settings, an Azure `customFeed`, an `.npmrc` under another name, secrets mounted into a Docker build, or Rush's `common/config/rush/.npmrc`. If yours is set only there, put it in the project's `.npmrc` or `pip.conf` too.
+
+A `package.json` changed some other way is checked at the next plain `npm install` in its folder, if the project has a lockfile: the packages the lockfile doesn't have, or has at a version outside the range asked for. That check doesn't read the other packages of a workspace. Gemini CLI and other MCP clients have no guard: there your agent asks Kleronic to check packages.
 
 </details>
 
@@ -61,11 +89,12 @@ It doesn't see inside a script file, `make`, `npm run`, a container or a remote 
 
 The guard sees packages one at a time. When your agent is about to say it is done, and a `package.json`, requirements file or `pyproject.toml` changed, Kleronic reads the finished lists once and hands the agent a short list of what to fix:
 
-- a direct dependency, npm or PyPI, with a known advisory (malware, Critical and High first; a lesser one only when a version of the same major clears it), or one that doesn't exist
+- a direct dependency, npm or PyPI, with a known advisory (malware, Critical and High first; a lesser one only when a version of the same major clears it), or one that doesn't exist, or not at the version asked for (unless `overrides` or `resolutions` set another: then the version in the lockfile is the one checked)
 - a well-known package your source imports, or a server your README, Procfile or Dockerfile starts, that no list has
-- two npm packages that `npm install` refuses to put together
+- two npm packages, both named in your lists, that `npm install` refuses to put together
+- a `package-lock.json` that is behind what `package.json` asks for, where `npm ci` stops (a lockfile that is behind only for packages your dependencies bring in isn't seen)
 
-Each thing is said once a session, a turn that changed no list costs no request, and nothing about your source leaves your machine. It says nothing when all is well, and nothing when a registry didn't answer. It doesn't read packages your dependencies bring in, or tell whether Python packages fit each other. `kleronic moments mute finish` turns it off.
+Each thing is said once a session, a turn that changed no list costs no request, and nothing about your source leaves your machine. It says nothing when all is well, and nothing when a registry didn't answer. A fix is meant to work when it is followed as it is written: the command is that of the tool the folder uses (its own lockfile or `packageManager`, else its workspace's), another package that has to move with it is named with a version, a deprecated version is called that, and a fix for a security hole never sends you back to an older major version. Where it couldn't tell, it says "it may need other packages moved too". It doesn't read packages your dependencies bring in, so a clash between those is missed, and with lockfiles of two tools in one folder and nothing that says which counts, it checks both. `kleronic moments mute finish` turns it off.
 
 </details>
 
@@ -74,8 +103,8 @@ Each thing is said once a session, a turn that changed no list costs no request,
 
 This is all of it (`kleronic sends` prints the same list):
 
-- **To npm (registry.npmjs.org):** the names of the packages an install, an npx run or a package.json edit adds, and of the direct dependencies in your project and the app folders inside it when a session starts, and again at the end of a turn that changed a package list, to see whether they are public and what version they resolve to. A name goes only when npm itself says this install asks the public registry (the guard runs your installed `npm config get registry` in an empty folder, with your settings and the project's registry lines) and nothing that pnpm, yarn or bun reads besides names another registry (one exception: a yarn release or yarn plugin that a project brings along can choose a registry in code, which the guard doesn't read), or when it is one of the exact names known to be public (the packages Kleronic tracks, a short list that ships with the plugin such as react and @types/node, and what your lockfile got from public npm) and nothing says your registry is private. A name npm doesn't have is also searched for, to suggest the right spelling. To stop it: uninstall the plugin.
-- **To PyPI (pypi.org):** the names of the Python packages that a pip install, uv add, uv pip install, uvx, uv tool run, uv tool install, pipx install, pipx run or pipx inject adds, or an edit to a requirements file or a pyproject.toml, with the version when one is pinned, to see whether they exist and what version they resolve to. Nothing goes when a session starts. At the end of a turn that changed a package list, the names of the direct dependencies in your requirements files and pyproject.toml go too, and when your source needs a package no list has, those of the packages they bring in (the missing one is never sent). A name goes only when every pip and uv setting the guard can find asks PyPI itself: the options, the PIP_ and UV_ variables, pip.conf, uv.toml, pyproject.toml and the requirements files. After a step it can't follow (such as sudo or a script run first), only the names on a list of well-known packages that ships with the plugin go. To stop it: uninstall the plugin.
+- **To npm (registry.npmjs.org):** the names of the packages an install, an npx run or a package.json edit adds, and of the direct dependencies in your project and the app folders inside it when a session starts, and again at the end of a turn that changed a package list, to see whether they are public and what version they resolve to. A name goes only when npm itself says this install asks the public registry (the guard runs your installed `npm config get registry` in an empty folder, with your settings and the project's registry lines) and nothing that pnpm, yarn or bun reads besides names another registry (one exception: a yarn release or yarn plugin that a project brings along can choose a registry in code, which the guard doesn't read), or when it is one of the exact names known to be public (the packages Kleronic tracks, the 10,000 most downloaded on npm, listed in the plugin, and what your lockfile got from public npm) and nothing says your registry is private. A name npm doesn't have is also searched for, to suggest the right spelling. `npx github:kleronic/plugins` and `kleronic check` send the names of the direct dependencies in the project you run them in, by the same rule, with the version of one written out in full, to see whether it exists. To stop it: uninstall the plugin.
+- **To PyPI (pypi.org):** the names of the Python packages that a pip install, uv add, uv pip install, uvx, uv tool run, uv tool install, pipx install, pipx run or pipx inject adds, or an edit to a requirements file or a pyproject.toml, with the version when one is pinned, to see whether they exist and what version they resolve to. Nothing goes when a session starts. At the end of a turn that changed a package list, the names of the direct dependencies in your requirements files and pyproject.toml go too, and when your source needs a package no list has, those of the packages they bring in (the missing one is never sent). `npx github:kleronic/plugins` and `kleronic check` send the same. A name goes only when every pip and uv setting the guard can find asks PyPI itself: the options, the PIP_ and UV_ variables, pip.conf, uv.toml, pyproject.toml and the requirements files. After a step it can't follow (such as sudo or a script run first), only the names on a list of well-known packages that ships with the plugin go. To stop it: uninstall the plugin.
 - **To OSV (api.osv.dev, Google's open vulnerability database):** the same names and their versions, once npm or PyPI has shown the name is public, and the IDs of advisories to read. To stop it: uninstall the plugin.
 - **To Kleronic, after an install:** the stack choices in it (such as stripe): name, version and the version it replaced. To stop it: `kleronic moments mute guard_line` or `kleronic quiet on`.
 - **To Kleronic, when a session starts:** totals of what the plugin did (such as 2 installs blocked) and whether Claude Code ran it; no name, version, path or ID goes with them. Once a day it also fetches the list of startup credits, and sends nothing with that. To stop it: `kleronic counts off` or DO_NOT_TRACK=1 stops the totals.

@@ -1,0 +1,12 @@
+{
+  "name": "kleronic",
+  "version": "0.2.27",
+  "private": true,
+  "description": "Reads the project you run it in and says what is wrong with its packages: names that don't exist, malware, known holes, packages the source needs that no list has.",
+  "license": "MIT",
+  "homepage": "https://github.com/kleronic/plugins",
+  "repository": { "type": "git", "url": "git+https://github.com/kleronic/plugins.git" },
+  "engines": { "node": ">=18" },
+  "bin": { "kleronic": "plugins/kleronic/bin/npx.mjs" },
+  "files": ["plugins/kleronic/bin", "plugins/kleronic/hooks", "plugins/kleronic/endpoint.json"]
+}

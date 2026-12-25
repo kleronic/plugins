@@ -1,4 +1,4 @@
 #!/usr/bin/env node
-// `kleronic`: sign-in, status, quiet mode, moments, sources, delete. Logic and tests: hooks/cli.mjs.
-import { main } from '../hooks/cli.mjs';
-process.exitCode = await main(process.argv.slice(2));
+// `kleronic`: check, sign-in, status, quiet mode, moments, sources, delete. Logic and tests: hooks/cli.mjs.
+// import() and not `import`: this file has no .mjs in its name, and Node 18 and 20 read it as CommonJS.
+import('../hooks/cli.mjs').then(async ({ main }) => { process.exitCode = await main(process.argv.slice(2), { timed: true }); });

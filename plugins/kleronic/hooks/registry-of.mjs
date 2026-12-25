@@ -2,7 +2,7 @@
 // variable, a prefix that moves npm's global file. So npm is asked: `npm config get registry`, and `@scope:registry` for a scoped
 // name. Only an answer of npm's own registry makes a name public; an error or no answer in 1.5 s is 'unknown'.
 //
-// Nothing a project holds can decide what runs (the fourth check: a repo's .corepack.env pointed Corepack at a pnpm of its own, and
+// Nothing a project holds can decide what runs (a repo's .corepack.env pointed Corepack at a pnpm of its own, and
 // asking pnpm ran it). npm is started by its full path, only when that path is npm's own npm-cli.js outside the project, in an
 // empty folder of ours. It never sees the project: the registry lines of the project's .npmrc, and no others, are read here,
 // checked to be plain URLs and written into that folder. pnpm, yarn and bun are never started, installed through Corepack or not:
@@ -12,7 +12,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
-import { cleanPath, CONFIG_MAX, inProject, program, projectTop, readJson, readPlain, real, up } from './safe.mjs';
+import { findLockfile, LOCK_TOOL, pinOf } from './lockfiles.mjs';
+import { cleanPath, CONFIG_MAX, inProject, program, projectTop, readJson, readPlain, real, there, up } from './safe.mjs';
 
 export const ASK_MS = 1500;
 const NPMJS = /^https?:\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?$/;
@@ -20,13 +21,35 @@ const URL_ = /^https?:\/\/[\w.:/@%~+-]+$/;
 const WIN = process.platform === 'win32';
 const isKind = (p, kind) => { try { return statSync(p)[kind](); } catch { return false; } };
 
-/** The tool a project uses, for an edit to its package.json: the one it pins, else its lockfile's. */
-export function projectTool(dir, lockfile) {
-  for (const d of up(real(dir))) {
-    const j = readJson(join(d, 'package.json')), p = /^([a-z]+)@/.exec(String(j?.packageManager ?? ''))?.[1] ?? [j?.devEngines?.packageManager].flat()[0]?.name;
-    if (typeof p === 'string') return p;
+/** The tool a folder's packages are added with: from the folder its lockfile is in (its own, or its workspace's top), else from the folder
+ *  itself, the nearest one up to the top of the repo that pins a tool, has a lockfile or a tool's own settings file. No sign anywhere: npm. */
+export function projectTool(dir) {
+  const lock = findLockfile(dir), at = lock && real(dirname(lock.file));
+  for (const d of up(at ?? real(dir))) {
+    const pin = pinOf(d);
+    if (pin) return pin;
+    if (d === at) return LOCK_TOOL[lock.kind];
+    const near = findLockfile(d)?.kind, set = Object.keys(SIGNS).find((f) => there(join(d, f)));
+    if (near || set) return LOCK_TOOL[near] ?? SIGNS[set];
+    if (there(join(d, '.git'))) break;
   }
-  return { 'pnpm-lock.yaml': 'pnpm', 'yarn.lock': 'yarn', 'bun.lock': 'bun', 'bun.lockb': 'bun' }[lockfile] ?? 'npm';
+  return 'npm';
+}
+
+export const TOOLS = ['npm', 'pnpm', 'yarn', 'bun'];
+/** Files that say which tool a folder is installed with. */
+const SIGNS = { 'package-lock.json': 'npm', 'npm-shrinkwrap.json': 'npm', 'pnpm-lock.yaml': 'pnpm', 'pnpm-workspace.yaml': 'pnpm', '.pnpmfile.cjs': 'pnpm', '.pnpmfile.mjs': 'pnpm', 'yarn.lock': 'yarn', '.yarnrc.yml': 'yarn', '.yarnrc': 'yarn', 'bun.lock': 'bun', 'bun.lockb': 'bun', 'bunfig.toml': 'bun' };
+/** Every tool that may install what a folder's package.json lists: those its own files name and, for a member of a workspace, those the
+ *  workspace's top names (`root`). With no such file it could be any of them, and then every tool's settings count. A pin to a tool that
+ *  isn't one of the four is kept, so that the answer is that it can't be told. */
+export function toolsOf(dir, root) {
+  const out = new Set();
+  for (const d of new Set([dir, ...(root ? [root] : [])])) {
+    for (const [f, t] of Object.entries(SIGNS)) if (there(join(d, f))) out.add(t);
+    const j = readJson(join(d, 'package.json')), pin = /^([a-z]+)@/.exec(String(j?.packageManager ?? ''))?.[1];
+    for (const p of [pin, ...[j?.devEngines?.packageManager].flat().map((x) => x?.name)]) if (typeof p === 'string') out.add(p);
+  }
+  return out.size ? [...out] : TOOLS;
 }
 
 /** The folders whose .npmrc npm may take as the project's, for an install in `dir`: the nearest with a package.json or node_modules,
@@ -134,7 +157,7 @@ const FILE = 'registries.json';
 const stamp = (p) => { try { const s = statSync(p); return `${s.mtimeMs}:${s.size}`; } catch { return ''; } };
 /** Asks npm once a session for each set of settings: kept as hashes and one word each, in one small file, and asked again when one of
  *  the person's own config files (`own`) has changed. */
-export async function registryAnswers(dir, { lines = [], flags = [], env = {}, scopes = [], ms = ASK_MS, session, stateDir, own = [] } = {}) {
+export async function registryAnswers(dir, { lines = [], flags = [], env = {}, scopes = [], ms = ASK_MS, session, stateDir, own = [], asked = new Map() } = {}) {
   const hash = (...x) => createHash('sha256').update(JSON.stringify(x)).digest('hex').slice(0, 24);
   const mine = Object.entries(process.env).filter(([k]) => /registry|npm_config|^(?:home|userprofile|appdata|prefix|path)$/i.test(k)).sort();
   const base = hash(session ?? '', projectTop(dir), lines, flags, Object.entries(env).sort(), mine, [join(homedir(), '.npmrc'), ...own].map(stamp));
@@ -144,7 +167,10 @@ export async function registryAnswers(dir, { lines = [], flags = [], env = {}, s
   const key = (s) => hash(base, s), out = {}, want = [];
   for (const s of ['', ...scopes]) { const v = kept[key(s)]; if (v === 'public' || v === 'private' || v === 'unknown') out[s] = v; else want.push(s); }
   if (!want.length) return out;
-  const t0 = Date.now(), got = await answer(dir, { lines, flags, env, scopes: want.filter(Boolean), ms });
+  // The same question for another folder of the same check waits for the one answer (`asked`): npm takes a third of a second to start.
+  const t0 = Date.now(), one = hash(base, want);
+  if (!asked.has(one)) asked.set(one, answer(dir, { lines, flags, env, scopes: want.filter(Boolean), ms }));
+  const got = await asked.get(one);
   Object.assign(out, Object.fromEntries(want.map((s) => [s, got[s] ?? 'unknown'])));
   // An npm that ran out of time is asked again next time; one that answered, or failed at once, isn't.
   if (session && Date.now() - t0 < ms) {

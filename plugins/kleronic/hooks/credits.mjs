@@ -1,4 +1,4 @@
-// Startup credits (docs/plans/founder-v1.md 3.4, package F7): official programs that pay Kleronic nothing, matched to
+// Startup credits: official programs that pay Kleronic nothing, matched to
 // the stack. Pure: no file, network or clock access of its own, so the plugin (credits.json read from disk) and the MCP
 // Worker (the same JSON imported) run one rule. The list is data/credits/programs.json, bundled by
 // tools/credits/bundle.mjs; a program shows only while visible() holds, and nothing here can read payment data
@@ -10,7 +10,7 @@ export const STAGE_LABEL = { bootstrapped: 'bootstrapped', pre_seed: 'pre-seed',
 export const AGE_LABEL = { under_2y: 'under 2 years old', '2_5y': '2 to 5 years old', '5_10y': '5 to 10 years old', over_10y: 'over 10 years old' };
 /** Terms older than this hide the program until someone re-reads its page. */
 export const MAX_CHECK_AGE_DAYS = 45;
-/** An adoption within this many days of a credits prompt for that tool in that app is tagged induced (plan section 4). */
+/** An adoption within this many days of a credits prompt for that tool in that app is tagged induced. */
 export const INDUCED_DAYS = 90;
 export const EARNS_NOTHING = 'Kleronic earns nothing from this.';
 
