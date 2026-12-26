@@ -1,6 +1,6 @@
 {
   "name": "kleronic",
-  "version": "0.2.27",
+  "version": "0.2.28",
   "private": true,
   "description": "Reads the project you run it in and says what is wrong with its packages: names that don't exist, malware, known holes, packages the source needs that no list has.",
   "license": "MIT",

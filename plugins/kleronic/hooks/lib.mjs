@@ -6,7 +6,7 @@
 // remotes or private-registry names. A test enforces it.
 
 import { asksFor, asksIn, byHand, heldIn, peersIn, rangesIn } from './deps.mjs';
-import { readdirSync, readFileSync, realpathSync, writeFileSync, existsSync, mkdirSync, chmodSync, rmSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, writeFileSync, existsSync, mkdirSync, chmodSync, renameSync, rmSync, statSync } from 'node:fs';
 import { basename, join, resolve, dirname, relative } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -1143,7 +1143,7 @@ export const notOurs = (dir, ws, folders, more = []) => { const own = membersOf(
 export async function sessionCard(input, opts = {}) {
   const dir = input?.cwd || process.cwd();
   // Earlier sessions' counts leave now, alongside the card's own checks (A2); this card's are counted for the next one.
-  const flushed = flushCounts({ stateDir: opts.stateDir, fetch: opts.fetch || fetch, url: opts.url, ms: 1500, env: opts.env });
+  const flushed = flushCounts({ stateDir: opts.stateDir, fetch: opts.fetch || fetch, url: opts.url, ms: 1500, env: opts.env, age: { now: opts.now, born: opts.born } });
   const t0 = Date.now();
   refused.clear();
   const ws = workspaceOf(dir);
@@ -1516,8 +1516,73 @@ export function readState(dir) {
   } catch { return { blocks: 0, lines: 0, declined: {}, asked: {}, quiet: false, muted: [], credits: {}, creditsShown: {}, counts: {}, fixPending: {}, cards: {} }; }
 }
 export function bumpState(dir, f) {
-  try { const st = readState(dir); f(st); mkdirSync(stateDirOf(dir), { recursive: true }); writeFileSync(join(stateDirOf(dir), 'state.json'), JSON.stringify(st)); } catch { /* fail open */ }
+  try {
+    const st = readState(dir); f(st);
+    // The first thing ever kept here may be a guard's answer, before any session start: the first day is noted while that can still be told.
+    if (!st.countsOff && !dntOn() && !existsSync(join(stateDirOf(dir), 'state.json'))) { try { firstDay(dir); } catch { /* the age is then unknown */ } }
+    mkdirSync(stateDirOf(dir), { recursive: true }); writeFileSync(join(stateDirOf(dir), 'state.json'), JSON.stringify(st));
+  } catch { /* fail open */ }
 }
+
+// ---------- how long the plugin has been here: one of six bands, at most once a day ----------
+
+/** The only thing about age that is ever sent, at a day's first session start. `age_unknown`: here before this was counted with
+ *  no first day to go by, or a clock that says the first day hasn't come yet. */
+export const AGE_EVENTS = ['age_day_0', 'age_days_1_7', 'age_days_8_14', 'age_days_15_28', 'age_later', 'age_unknown'];
+/** On the machine only: `first-day` holds one UTC date (or the word unknown), and an empty file named for the last day counted. */
+export const FIRST_DAY = 'first-day';
+export const COUNTED_DAY = /^counted-\d{4}-\d{2}-\d{2}$/;
+const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+const isDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s)) && Number.isFinite(Date.parse(s));
+const daysFrom = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
+/** A home folder that is thrown away with the job or the cloud session: each would look like a new install, so none is counted. */
+const THROWAWAY = ['CI', 'CONTINUOUS_INTEGRATION', 'GITHUB_ACTIONS', 'GITLAB_CI', 'BUILDKITE', 'TF_BUILD', 'JENKINS_URL', 'TEAMCITY_VERSION', 'CODEBUILD_BUILD_ID', 'CLAUDE_CODE_REMOTE'];
+export const throwaway = (env = process.env) => THROWAWAY.some((k) => env[k] && !/^(?:0|false|no)$/i.test(env[k]));
+/** When these plugin files were put on this machine. */
+const bornAt = () => { const s = statSync(new URL(import.meta.url)); return s.birthtimeMs || s.ctimeMs; };
+/** The day this install was first used, or 'unknown'. Written down once. An install from before this was kept goes by the day its
+ *  first card was shown (state.json), else it is unknown. No state at all is a new install only when the plugin's own files
+ *  are new too: a state folder that keeps being deleted isn't a new install every day. */
+function firstDay(dir, { now = Date.now(), born, keep = true } = {}) {
+  const home = stateDirOf(dir), file = join(home, FIRST_DAY), today = utcDay(now);
+  if (existsSync(file)) { const s = readFileSync(file, 'utf8').trim(); return isDay(s) ? s : 'unknown'; }
+  let day;
+  if (existsSync(join(home, 'state.json'))) { const s = readState(dir).firstShown; day = isDay(s) && s <= today ? s : 'unknown'; }
+  else day = daysFrom(utcDay(born ?? bornAt()), today) > 1 ? 'unknown' : today;
+  if (keep) {
+    const part = `${file}.${process.pid}`;
+    mkdirSync(home, { recursive: true });
+    // Whole or not at all: another session starting now never reads half a date.
+    try { writeFileSync(part, day, { mode: 0o600 }); renameSync(part, file); } catch (e) { rmSync(part, { force: true }); if (!existsSync(file)) throw e; }
+  }
+  return day;
+}
+export function ageBand(first, today) {
+  const n = isDay(first) ? daysFrom(first, today) : -1;
+  return n < 0 ? 'age_unknown' : n === 0 ? 'age_day_0' : n <= 7 ? 'age_days_1_7' : n <= 14 ? 'age_days_8_14' : n <= 28 ? 'age_days_15_28' : 'age_later';
+}
+/** What the next session start would send, for `kleronic counts`: the band, or why there is none. Writes nothing. */
+export function ageNow(dir, { now = Date.now(), born, env = process.env } = {}) {
+  try {
+    if (throwaway(env)) return { none: 'not counted in CI or a cloud session' };
+    if (existsSync(join(stateDirOf(dir), `counted-${utcDay(now)}`))) return { none: 'counted already today' };
+    return { band: ageBand(firstDay(dir, { now, born, keep: false }), utcDay(now)) };
+  } catch { return { none: "not counted: this machine's Kleronic folder can't be read" }; }
+}
+/** Takes today's one count, or null. The file named for the day is made only if it isn't there, so of two sessions starting at once
+ *  one gets it, and where nothing can be written nothing is counted. A later day already counted means the clock went back:
+ *  today is passed over (put forward again, that later day may count once more). `back` gives the day back when the count can't have arrived. */
+function takeAge(dir, { now = Date.now(), born } = {}) {
+  try {
+    const home = stateDirOf(dir), today = utcDay(now), mine = `counted-${today}`, band = ageBand(firstDay(dir, { now, born }), today);
+    const had = readdirSync(home).filter((f) => COUNTED_DAY.test(f) && f !== mine);
+    writeFileSync(join(home, mine), '', { flag: 'wx', mode: 0o600 });
+    for (const f of had) { try { rmSync(join(home, f), { force: true }); } catch { /* next time */ } }
+    return had.some((f) => f > mine) ? null : { band, back: () => { try { rmSync(join(home, mine), { force: true }); } catch { /* counted as sent */ } } };
+  } catch { return null; }
+}
+/** The request surely wasn't counted: it never left, or Kleronic turned it away unread. Anything else (a timeout, say) may have been. */
+const notCounted = (e) => /^http (?:429|503)$/.test(e?.message) || ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(e?.cause?.code ?? e?.code);
 
 let CHOICES;
 /** npm name -> taxonomy vendor for stack choices (choices.json, built from the taxonomy). */
@@ -1706,17 +1771,22 @@ export const pluginAgent = (env = process.env) => (env.CLAUDECODE === '1' ? 'kle
  *  identifier, not even the Kleronic session) to kleronic-mcp's POST /count, and takes what was sent off the local
  *  totals once it's accepted. Only to Kleronic's own endpoints (sessionAllowed). Off with `kleronic counts off` or
  *  DO_NOT_TRACK=1; Kleronic's own checks (KLERONIC_INTERNAL=1) are marked so the service counts them apart as internal.
- *  Silent on any failure: the counts wait for the next session. */
-export async function flushCounts({ stateDir, fetch: f = fetch, url = MCP_URL, ms = 1500, env = process.env } = {}) {
+ *  Silent on any failure: the counts wait for the next session.
+ *  `age` (a session start): the day's one AGE_EVENTS band goes in the same request. It is never kept with the waiting totals, so two
+ *  days' bands can't leave together and be joined. A request of its own would hide nothing: it would come from the same address
+ *  in the same second, and the service keeps no requests, only each day's sums. */
+export async function flushCounts({ stateDir, fetch: f = fetch, url = MCP_URL, ms = 1500, env = process.env, age } = {}) {
   const st = readState(stateDir);
   const counts = st.counts;
-  if (st.countsOff || dntOn(env) || !Object.keys(counts).length || !sessionAllowed(url)) return false;
+  if (st.countsOff || dntOn(env) || !sessionAllowed(url)) return false;
+  const aged = age && !throwaway(env) ? takeAge(stateDir, age) : null;
+  if (!aged && !Object.keys(counts).length) return false;
   try {
     const r = await getJson(f, new URL('/count', url).href, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json',
-      'user-agent': pluginAgent(env), ...(env.KLERONIC_INTERNAL === '1' ? { 'x-kleronic-internal': '1' } : {}) }, body: JSON.stringify({ counts }) }, ms);
+      'user-agent': pluginAgent(env), ...(env.KLERONIC_INTERNAL === '1' ? { 'x-kleronic-internal': '1' } : {}) }, body: JSON.stringify({ counts: { ...counts, ...(aged ? { [aged.band]: 1 } : {}) } }) }, ms);
     if (r.status !== 200 || r.body?.ok !== true) return false;
-  } catch { return false; }
-  bumpState(stateDir, (x) => { for (const [e, n] of Object.entries(counts)) { const left = (x.counts[e] || 0) - n; if (left > 0) x.counts[e] = left; else delete x.counts[e]; } });
+  } catch (e) { if (notCounted(e)) aged?.back(); return false; }
+  if (Object.keys(counts).length) bumpState(stateDir, (x) => { for (const [e, n] of Object.entries(counts)) { const left = (x.counts[e] || 0) - n; if (left > 0) x.counts[e] = left; else delete x.counts[e]; } });
   return true;
 }
 

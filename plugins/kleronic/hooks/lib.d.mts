@@ -4,7 +4,7 @@ export type { Fix, FetchLike, Spec, Verdict, VerdictCache, Visibility, Visibilit
 export { affects, checkAll, classify, cmpVer, editDistance, exactVersion, findFix, getJson, NPM, OSV, parseVer, resolveSpec, safeFix, splitSpec } from './advisories.mjs';
 export { parseInstall } from './shell.mjs';
 export type RegistryConf = { registry: string; scopes: Record<string, string>; npmAuth?: true; authScopes?: string[] };
-export type Opts = { platform?: string; fetch?: FetchLike; ms?: number; budgetMs?: number; deadline?: number; cache?: VisibilityCache; verdicts?: VerdictCache; env?: Record<string, string | undefined>; notPublic?: (name: string) => 'skip' | 'ask' | undefined; conf?: RegistryConf; py?: { env?: Record<string, string | undefined>; home?: string; top?: string }; publicSnapshot?: Set<string>; stateDir?: string; url?: string; before?: Record<string, string>; now?: number; programs?: import('./credits.mjs').Program[]; refreshCredits?: (o: { stateDir?: string; fetch?: FetchLike; ms?: number }) => Promise<boolean> };
+export type Opts = { platform?: string; fetch?: FetchLike; ms?: number; budgetMs?: number; deadline?: number; cache?: VisibilityCache; verdicts?: VerdictCache; env?: Record<string, string | undefined>; notPublic?: (name: string) => 'skip' | 'ask' | undefined; conf?: RegistryConf; py?: { env?: Record<string, string | undefined>; home?: string; top?: string }; publicSnapshot?: Set<string>; stateDir?: string; url?: string; before?: Record<string, string>; now?: number; born?: number; programs?: import('./credits.mjs').Program[]; refreshCredits?: (o: { stateDir?: string; fetch?: FetchLike; ms?: number }) => Promise<boolean> };
 export type State = { blocks: number; lines: number; declined: Record<string, number>; asked: Record<string, string>; quiet: boolean; muted: string[]; firstShown?: string;
   credits: import('./credits.mjs').Answers; creditsShown: Record<string, string>; creditAsked?: string;
   counts: Partial<Record<PluginEvent, number>>; fixPending: Record<string, number>; cards: Record<string, string>; countsOff?: true };
@@ -60,7 +60,13 @@ export function tally(st: State, event: string, n?: number, env?: Record<string,
 export function dntOn(env?: Record<string, string | undefined>): boolean;
 export function fixKey(name: string, version?: string | null): string;
 export function pluginAgent(env?: Record<string, string | undefined>): string;
-export function flushCounts(opts?: { stateDir?: string; fetch?: FetchLike; url?: string; ms?: number; env?: Record<string, string | undefined> }): Promise<boolean>;
+export function flushCounts(opts?: { stateDir?: string; fetch?: FetchLike; url?: string; ms?: number; env?: Record<string, string | undefined>; age?: { now?: number; born?: number } }): Promise<boolean>;
+export const AGE_EVENTS: string[];
+export const FIRST_DAY: string;
+export const COUNTED_DAY: RegExp;
+export function throwaway(env?: Record<string, string | undefined>): boolean;
+export function ageBand(first: string, today: string): string;
+export function ageNow(dir?: string, opts?: { now?: number; born?: number; env?: Record<string, string | undefined> }): { band?: string; none?: string };
 export function choices(): Record<string, string>;
 export function agentContext(depNames: string[], st: State, dir?: string, labels?: Record<string, string>): string;
 export const APP_LABEL: RegExp;

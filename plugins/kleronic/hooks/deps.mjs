@@ -154,7 +154,10 @@ function holds(dir, root) {
   // patch-package: patches/lodash+4.17.20.patch, patches/@scope+name+1.0.0.patch, or the folder a script gives it. pnpm's `patchesDir`
   // holds lodash@4.17.20.patch and @scope__name@1.0.0.patch.
   for (const [d, j] of new Map([[top, pj], [dir, mine]])) {
-    const said = Object.values(isMap(j.scripts) ? j.scripts : {}).filter((s) => typeof s === 'string' && s.length <= 20_000 && s.includes('--patch-dir')).flatMap((s) => [...s.matchAll(/--patch-dir[= ] {0,20}(?:"([^"]{1,300})"|'([^']{1,300})'|([^\s"';&|]{1,300}))/g)].map((m) => m[1] ?? m[2] ?? m[3]));
+    const run = Object.values(isMap(j.scripts) ? j.scripts : {}).filter((s) => typeof s === 'string' && s.length <= 20_000);
+    // A shell file one of them runs says it as well as the script itself would: npm starts both in this folder.
+    const shell = [...new Set(run.flatMap((s) => s.match(/[\w@./-]{1,200}\.(?:ba|z)?sh\b/g) ?? []))].slice(0, 20).map((f) => join(d, f)).filter((f) => inProject(f, top) && there(f)).map((f) => readPlain(f, CONFIG_MAX) ?? '');
+    const said = [...run, ...shell].filter((s) => s.includes('--patch-dir')).flatMap((s) => [...s.matchAll(/--patch-dir[= ] {0,20}(?:"([^"]{1,300})"|'([^']{1,300})'|([^\s"';&|]{1,300}))/g)].map((m) => m[1] ?? m[2] ?? m[3]));
     const theirs = d === top && any('pnpm') ? [pj.pnpm?.patchesDir, topValue(yaml, 'patchesDir')] : [];
     for (const f of new Set(['patches', ...said, ...theirs].filter((x) => typeof x === 'string' && x).map((x) => join(d, x)))) {
       let kids = [];

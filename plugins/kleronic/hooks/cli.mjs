@@ -13,7 +13,7 @@ import { clearOld } from './finish-state.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fitScreen, readRecord, releasesScreen } from './history.mjs';
-import { APP_LABEL, authHeader, bumpState, readAppLabels, withAppLabels, writeAppLabel, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, PLUGIN_EVENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
+import { ageNow, APP_LABEL, authHeader, COUNTED_DAY, FIRST_DAY, bumpState, readAppLabels, withAppLabels, writeAppLabel, sessionAllowed, stackPairs, clearSession, creditPrograms, endpointUrl, MOMENT_WHAT, MOMENTS, PLUGIN_EVENTS, readSession, readState, setCreditAnswers, stateDirOf, writeSession } from './lib.mjs';
 import { AGE_LABEL, AGES, EARNS_NOTHING, matchPrograms, savingsNote, STAGE_LABEL, STAGES } from './credits.mjs';
 
 const pad = (l) => l.padEnd(11);
@@ -140,16 +140,20 @@ async function status(io) {
   return 0;
 }
 
+/** The files named for a day the age band was counted (lib.mjs takeAge). */
+const countedIn = (dir) => { try { return readdirSync(dir).filter((f) => COUNTED_DAY.test(f)); } catch { return []; } };
+
 /** `kleronic counts [on|off]`: the usage counts waiting to be sent, exactly as they'll be sent (fixed event names and
  *  totals, nothing else), and the switch. Off stops counting and sending; DO_NOT_TRACK=1 does the same. */
 function countsCmd(io, [arg]) {
   if (arg !== undefined && arg !== 'on' && arg !== 'off') { io.out('usage: kleronic counts [on|off]'); return 1; }
   if (arg) bumpState(io.home, (st) => { if (arg === 'off') { st.countsOff = true; st.counts = {}; } else delete st.countsOff; });
   const st = readState(io.home);
-  const pending = PLUGIN_EVENTS.filter((e) => st.counts[e]).map((e) => `${e} ${st.counts[e]}`).join(', ') || 'none';
+  const pending = PLUGIN_EVENTS.filter((e) => st.counts[e]).map((e) => `${e} ${st.counts[e]}`).join(', ') || 'none', age = ageNow(io.home);
   io.out([
     `${pad('Counts')}${st.countsOff ? 'off: nothing is counted or sent' : 'on'}`,
     `${pad('Waiting')}${st.countsOff ? 'none' : pending}`,
+    ...(st.countsOff ? [] : [`${pad('Age')}${age.band ? `${age.band} 1` : age.none} (one band a day, never the date)`]),
     `${pad('Sent as')}{"counts":{"<event>":<total>}} at the next session start`,
     `${pad('')}nothing else: no package, repo, path, version or ID`,
     `${pad('')}kleronic counts off · kleronic counts on`,
@@ -249,7 +253,7 @@ async function del(io, args) {
   const dir = stateDirOf(io.home);
   // Turning counts off is a choice, not data: deleting everything must not turn them back on.
   const keepOff = readState(io.home).countsOff === true;
-  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'osv-down.json', 'apps.json']) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
+  for (const f of ['session.json', 'state.json', 'pending.json', 'record.json', 'verdicts.json', 'npm-visibility.json', 'osv-down.json', 'apps.json', FIRST_DAY, ...countedIn(dir)]) { try { rmSync(join(dir, f), { force: true }); } catch { /* gone */ } }
   clearOld(dir, Date.now(), true);
   try { if (!readdirSync(dir).length) rmSync(dir, { recursive: true, force: true }); } catch { /* gone */ }
   if (keepOff) bumpState(io.home, (st) => { st.countsOff = true; });

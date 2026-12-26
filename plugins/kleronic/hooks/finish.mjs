@@ -225,7 +225,7 @@ async function otherWay({ name, version, other, has }, deps, picked, { peers, wa
  *  advisory isn't worth any of these. */
 function settle(r, got) {
   r.beside = got.say; r.moves = got.moves;
-  if (!got.ok) r.stuck = true; else if (got.unsure) r.unsure = true;
+  if (!got.ok) r.stuck = true; else if (got.unsure) { r.unsure = true; if (got.blank) r.blank = got.blank; }
   if (got.version !== r.fix.version) r.fix = { ...r.fix, version: got.version };
 }
 async function besideNpm({ found, pub, pick, docs, watched, deadline, top, vet }) {
@@ -389,6 +389,14 @@ function pagesOf(raw) {
     return path === null ? r : { ok: r.ok, status: r.status, headers: r.headers, body: r.body, json: async () => { const j = await r.json(); pages.set(path, j); return j; } };
   } };
 }
+/** What a version needs when PyPI has no list of it (an older upload, 26 Dec: django-debug-toolbar 3.6.0): the packages its newest version asks
+ *  for and the frameworks it says it is for, each only to be named as one it couldn't be told about, but for a version it says it was made for. */
+function unlisted(info, newest) {
+  const out = new Map(), made = (Array.isArray(info.classifiers) ? info.classifiers : []).map((c) => /^Framework :: (\w[\w .-]{0,40}?)(?: :: (\d+\.\d+))?$/.exec(c)).filter(Boolean);
+  for (const l of (Array.isArray(newest?.requires_dist) ? newest.requires_dist : []).slice(0, 500)) { const r = parseReq(l), at = l.indexOf(';'); if (r?.name && (at < 0 || markerSays(l.slice(at + 1)) !== false)) out.set(r.name, []); }
+  for (const [, name, v] of made) { const n = pyName(name); out.set(n, [...(out.get(n) ?? []), ...(v ? [v] : [])]); }
+  return [...out].map(([name, vs]) => ({ name, fits: (x) => vs.some((v) => x === v || x.startsWith(`${v}.`)) }));
+}
 /** The same question for Python: what each package's own page says it needs, by the Python the project runs on where that is known. `dirOf`:
  *  the folder a line belongs to, `lowest`: the lowest Python that folder says it runs on. */
 async function besidePy({ found, specs, pages, net, deadline, vet, dirOf, lowest }) {
@@ -404,14 +412,17 @@ async function besidePy({ found, specs, pages, net, deadline, vet, dirOf, lowest
       const v = pinned(s.spec) ?? pickPy(s.spec, (await list(s.name)) ?? [], { pre: s.pre }), pin = pinned(s.had);
       if (v && (!have.has(s.name) || s.locked)) have.set(s.name, { v, extras: s.extras.replace(/[[\]]/g, '').split(',').filter(Boolean), py: s, ...(pin || !s.had.length ? {} : { takes: (x) => allows(s.had, x) }) });
     });
+    for (const s of near) if (have.has(s.name)) { const h = have.get(s.name); have.delete(s.name); have.set(s.name, h); }
     if (low ?? python) have.set(PY, { v: low ?? python });
     const memo = new Map(), asks = async (n, v) => {
       if (n === PY) return [];
       const k = `${n}/${v}`;
-      if (!memo.has(k)) memo.set(k, infoOf(n, v).then((info) => {
+      if (!memo.has(k)) memo.set(k, infoOf(n, v).then(async (info) => {
         if (!info) return null;
+        const bare = Array.isArray(info.requires_dist) ? [] : unlisted(info, (await page(n))?.info).filter((x) => have.has(x.name));
         const who = `${n} ${plainVersion(v)}`.trim(), runs = info.requires_python ? parseSpec(info.requires_python) : null;
         return [...(runs ? [{ name: PY, ok: (x) => allows(runs, x), say: `${who} needs Python ${saySpec(runs)}, and this project says it runs on ${plainVersion(low ?? python)}` }] : []),
+          ...bare.map(({ name, fits }) => ({ name, blank: true, ok: (x) => fits(x) || null, say: (x) => `PyPI doesn't list what ${who} needs, so whether it goes with ${name} ${plainVersion(x)} couldn't be told` })),
           ...(Array.isArray(info.requires_dist) ? info.requires_dist : []).slice(0, 500).flatMap((l) => {
             const r = parseReq(l), at = l.indexOf(';'), counts = at < 0 ? true : markerSays(l.slice(at + 1), { python, extras: have.get(n)?.extras });
             return !r?.name || counts === false ? [] : [{ name: r.name, ok: (x) => allows(r.spec, x) || (counts ? false : null), say: `${who} asks for ${r.name}${saySpec(r.spec)}` }];
@@ -571,8 +582,17 @@ const WORST = (a, b) => rank(a.r) - rank(b.r) || Number(b.r.sev === 'CRITICAL') 
 export const notWorth = (r) => r.kind === 'lesser' && (r.fix.kind !== 'fix' || r.unsure || r.stuck || !!r.beside?.length);
 /** What a look found that is worth saying, each once in each place it is in, worst first. */
 export function worthSaying(found) {
-  const seen = new Set();
-  return found.filter((x) => { const k = JSON.stringify([!!x.py, x.r.kind, x.r.name, x.r.version, x.r.other, x.d?.at?.[0], x.d?.from, x.d?.catalog, x.r.kind === 'undeclared' && x.py?.dir, x.py?.from]); if (notWorth(x.r) || seen.has(k)) return false; seen.add(k); return true; }).sort(WORST);
+  const seen = new Set(), same = new Map();
+  // Nothing to write in either file: the same Python hole in two lists is one thing, with both named.
+  const once = found.map((x) => {
+    if (!x.py || x.r.kind !== 'cve' || x.r.fix?.kind === 'fix') return x;
+    const k = `${x.r.name} ${x.r.version}`, one = same.get(k), files = [x.py.from, ...(x.py.also ?? [])];
+    if (one) { for (const f of files) if (f !== one.py.from) one.py.also.add(f); one.asks = [...(one.asks ?? []), ...(x.asks ?? [])]; return null; }
+    const y = { ...x, py: { ...x.py, also: new Set(x.py.also) } };
+    same.set(k, y);
+    return y;
+  }).filter(Boolean);
+  return once.filter((x) => { const k = JSON.stringify([!!x.py, x.r.kind, x.r.name, x.r.version, x.r.other, x.d?.at?.[0], x.d?.from, x.d?.catalog, x.r.kind === 'undeclared' && x.py?.dir, x.py?.from]); if (notWorth(x.r) || seen.has(k)) return false; seen.add(k); return true; }).sort(WORST);
 }
 /** Each finding in words: [what is wrong, what to do about it]. `person`: read by the person, not by their agent. */
 export function inWords(now, { js, files, at, top }, { person = false } = {}) {
@@ -588,13 +608,14 @@ export function inWords(now, { js, files, at, top }, { person = false } = {}) {
   // A constraints file that doesn't let the new version in: with the list alone changed, pip refuses.
   const capped = (p, v) => { const f = [...new Set((p.caps ?? []).filter((c) => !allows(c.spec, v)).map((c) => (c.path && plainPath(at(c.path))) || 'the constraints file'))]; return f.length ? `, and change it in ${f.slice(0, 3).join(' and ')} too` : ''; };
   const pyFile = (p) => [p.from, ...(p.also ?? [])].slice(0, 4).map((f) => (f && plainPath(at(f))) || 'the requirements file').join(' and ');
+  const lists = files.filter(isPyList).length > 1;
   return now.map(({ r, d, py: p }) => {
-    const whereIn = `${d?.as ? ` (listed as ${show(d.as, 100)})` : ''}${d?.at?.length ? ` in ${d.at.slice(0, 3).map(place).join(' and ')}${d.at.length > 3 ? ` and ${d.at.length - 3} more folders` : ''}` : ''}`, pair = `${show(r.name, 100)} ${plainVersion(r.version)}`.trim();
+    const whereIn = `${d?.as ? ` (listed as ${show(d.as, 100)})` : ''}${d?.at?.length ? ` in ${d.at.slice(0, 3).map(place).join(' and ')}${d.at.length > 3 ? ` and ${d.at.length - 3} more folders` : ''}` : ''}${p?.from && lists && (r.kind === 'missing' || r.kind === 'malware' || (r.kind === 'cve' && r.fix?.kind !== 'fix')) ? ` in ${pyFile(p)}` : ''}`, pair = `${show(r.name, 100)} ${plainVersion(r.version)}`.trim();
     const use = r.fix?.kind === 'fix' ? (p ? `in ${pyFile(p)} ${pyLine(p, r.fix.version)}${p.locked ? ', then lock again' : ''}${p.set ? ' (tool.uv.override-dependencies sets its version: change it there)' : ''}${capped(p, r.fix.version)}` : r.moves?.length || r.holds ? together(r, d) : run(r.name, r.fix.version, d)) : '';
     const jump = ({ older: ' (an older version: nothing newer is safe)', major: ' (a new major version: check what changed)' }[r.fix?.tier] ?? (r.fix?.tier === 'same' && r.kind === 'cve' && !sameStep(r.version, r.fix.version) ? ' (before 1.0 that may break things: check what changed)' : '')) + (r.fix?.deprecated ? `; ${leftBy(r.fix)}` : '');
     // What goes with it: named with a version, or said to be needed, never left out.
     const others = r.beside?.slice(0, 2).join(' and '), extra = p ? (r.moves ?? []).map((m) => `${r.with?.get(m.name) ? pyLine(r.with.get(m.name), m.version) : `write ${m.name}==${m.version}`}${jumpOf(m.from, m.version)}`) : (r.moves ?? []).filter((m) => jumpOf(m.from, m.version)).map((m) => `${m.name} ${m.version} is a new major version too`);
-    const rest = (r.python ? `; it needs Python ${r.python} or newer` : '') + (r.stuck && r.beside.at(-1)?.includes(' needs Python ') ? `; ${show(r.beside.at(-1), 200)}, so that has to go up first` : r.stuck ? `; ${others}, so other packages have to move too, and which wasn't worked out here` : r.moves?.length ? `; ${others}, so ${p ? `also ${extra.join(' and ')}` : `they move together${extra.length ? ` (${extra.join(', ')})` : ''}`}` : r.unsure ? '; it may need other packages moved too' : '');
+    const rest = (r.python ? `; it needs Python ${r.python} or newer` : '') + (r.stuck && r.beside.at(-1)?.includes(' needs Python ') ? `; ${show(r.beside.at(-1), 200)}, so that has to go up first` : r.stuck ? `; ${others}, so other packages have to move too, and which wasn't worked out here` : r.moves?.length ? `; ${others}, so ${p ? `also ${extra.join(' and ')}` : `they move together${extra.length ? ` (${extra.join(', ')})` : ''}`}` : r.unsure ? `; ${r.blank ? show(r.blank, 200) : 'it may need other packages moved too'}` : '');
     if (r.kind === 'malware') return [`${pair}${whereIn} is flagged as malware (${r.id})`, 'remove it'];
     if (r.kind === 'missing') return [`${r.name}${whereIn} doesn't exist on ${p ? 'PyPI' : 'npm'}, so installing fails`, r.suggestion ? (person ? `use ${r.suggestion}, if that is what was meant` : `did you mean ${r.suggestion}?`) : p && WITH_PYTHON.has(r.name) ? 'remove it: it comes with Python itself' : 'remove it or use the real name'];
     if (r.kind === 'noversion' && !p) return [`${r.name}${whereIn} has no ${plainRange(r.version) ? `version ${plainRange(r.version)}` : 'version that fits what is asked for'} on npm, so installing fails`, `use one that exists${plainVersion(r.newest) ? ` (the newest is ${plainVersion(r.newest)})` : ''}`];

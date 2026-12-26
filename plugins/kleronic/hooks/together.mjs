@@ -70,26 +70,29 @@ export function newerOf(versions, from, { cmp, same, per = 2 }) {
 const TURNS = 24;
 /** `name` goes to `to`: what else has to, for all that is asked to hold again. `have`: Map of name to { v, takes? } (`takes(v)`: the list lets
  *  the tool take that version by itself, so nobody has to be told). `asks(name, v)`: [{ name, ok(v), say }], ok true, false or null
- *  for "on some machines"; null when it couldn't be read. `options(name, ok)`: the newer versions `ok` lets through, best first. `safe(name, v)`.
- *  Returns { ok, moves: [{ name, from, version }], say, unsure }. What didn't hold before isn't this version's doing. */
+ *  for "on some machines", or, with `blank`, for a version whose own list of needs is missing; null when it couldn't be read. `options(name, ok)`: the newer versions `ok` lets through, best first. `safe(name, v)`.
+ *  Returns { ok, moves: [{ name, from, version }], say, unsure, blank }. What didn't hold before isn't this version's doing. */
 export async function whatMoves({ name, to, have, asks, options, safe }) {
   const at = new Map([...have].map(([n, h]) => [n, h.v])), was = new Map(at), moved = new Set([name]), quiet = new Set(), say = [];
   at.set(name, to);
-  let unsure = false;
-  const wrong = async (map) => {
-    const out = [], maybe = [];
-    await pool([...map], 16, async ([n, v]) => {
+  let unsure = false, blank;
+  const said = new Map(), wrong = async (map) => {
+    // In the order of the lists, whichever answer comes first: what is moved next is picked from it.
+    const each = [...map].map(() => ({ out: [], maybe: [] }));
+    await pool([...map], 16, async ([n, v], i) => {
+      const { out, maybe } = each[i];
       const list = await asks(n, v);
       if (!list) { maybe.push(n); return; }
-      for (const q of list) { if (q.name === n || !map.has(q.name)) continue; const ok = q.ok(map.get(q.name)); if (ok !== true) (ok === false ? out : maybe).push(ok === false ? { by: n, on: q.name, say: q.say } : `${n}|${q.name}`); }
+      for (const q of list) { if (q.name === n || !map.has(q.name)) continue; const ok = q.ok(map.get(q.name)); if (ok === false) out.push({ by: n, on: q.name, say: q.say }); else if (ok !== true) { const k = q.blank ? `${n} ${v}|${q.name} ${map.get(q.name)}` : `${n}|${q.name}`; maybe.push(k); if (q.blank) said.set(k, q.say(map.get(q.name))); } }
     });
-    return { out, maybe };
+    return { out: each.flatMap((x) => x.out), maybe: each.flatMap((x) => x.maybe) };
   };
   const before = await wrong(was), key = (x) => `${x.by}|${x.on}`, old = new Set(before.out.map(key)), oldMaybe = new Set(before.maybe);
-  const done = (ok) => ({ ok, moves: (ok ? [...moved] : []).filter((n) => n !== name && !quiet.has(n)).map((n) => ({ name: n, from: was.get(n), version: at.get(n) })), say, unsure });
+  const done = (ok) => ({ ok, moves: (ok ? [...moved] : []).filter((n) => n !== name && !quiet.has(n)).map((n) => ({ name: n, from: was.get(n), version: at.get(n) })), say, unsure, ...(blank ? { blank } : {}) });
   for (let i = 0; i < TURNS; i++) {
     const { out, maybe } = await wrong(at), now = out.filter((x) => !old.has(key(x)) || moved.has(x.by) || moved.has(x.on)).filter((x) => !(old.has(key(x)) && at.get(x.by) === was.get(x.by) && at.get(x.on) === was.get(x.on)));
-    unsure = maybe.some((m) => !oldMaybe.has(m) || !m.includes('|'));
+    const newly = maybe.filter((m) => !oldMaybe.has(m) || !m.includes('|'));
+    unsure = newly.length > 0; blank = said.get(newly.find((m) => said.has(m)));
     if (!now.length) return done(true);
     const x = now.find((y) => !moved.has(y.by) || !moved.has(y.on));
     if (!x) { say.push(...now.slice(0, 2).map((y) => y.say)); return done(false); }
@@ -117,7 +120,7 @@ export async function goesWith({ name, fix, ...rest }) {
   let first = null;
   for (const to of tries) {
     const got = { version: to, ...await whatMoves({ name, to, ...rest }) };
-    if (got.ok && !got.moves.length && (!got.unsure || first?.unsure !== false)) return got;
+    if (got.ok && !got.moves.length && (!got.unsure || (!got.blank && first?.unsure !== false))) return got;
     if (!first || (got.ok && !first.ok)) first = got;
   }
   return first;

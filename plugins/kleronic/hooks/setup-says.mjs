@@ -29,7 +29,7 @@ const TOOL_FOLDERS = 200, TOOL_FILES = 400, COPIES = /[\\/]\.\w+[\\/]worktrees$/
 /** Any mention of a registry that is set, given or named by address, and the hosts of those that companies run. What follows it has to be
  *  plainly public npm or PyPI; anything else, a variable too, means "may be private" (26 Dec: each rule that tried to tell a harmless
  *  mention from the rest let another file through). What makes that bearable is the list in best-known.txt. */
-const HOSTED = 'codeartifact|artifactory|jfrog|nexus|verdaccio|cloudsmith|gemfury|fury\\.io|pkgs\\.dev\\.azure|pkgs\\.visualstudio|npm\\.pkg\\.github|-(?:npm|python)\\.pkg\\.dev|packages/(?:npm|pypi)\\b|devpi|pypiserver';
+const HOSTED = 'codeartifact|artifactory|jfrog|nexus|verdaccio|cloudsmith|gemfury|(?<!badge\\.)fury\\.io|pkgs\\.dev\\.azure|pkgs\\.visualstudio|npm\\.pkg\\.github|-(?:npm|python)\\.pkg\\.dev|packages/(?:npm|pypi)\\b|devpi|pypiserver';
 const JS = new RegExp(`registry[-_]?(?:url|server|host|uri)?["']?\\]? ?(?:[=:]|\\?=)|registry[-_](?:url|server)|(?:^|[^\\w-])npm_registry\\w*|(?:npm|yarn|bun|pnpm)_config_\\w{0,30}registry|\\b(?:set|config|c)\\b(?=.{0,60}registry)|--\\S{0,60}registry|\\bregistry ?["']?https?:|npmRegistryServer|${HOSTED}`, 'gi');
 const PY = new RegExp(`index[-_]?url|extra[-_]?index|find[-_]links|default[-_]index|(?:PIP|UV)_\\w{0,30}INDEX|--index\\b|(?:^|\\s)-i[ =]?["']?(?:https?:|[$%{])|\\b(?:set|config)\\b(?=.{0,60}\\bindex\\b)|${HOSTED}`, 'gi');
 const NPMJS = /^(?:https?:)?\/\/registry\.(?:npmjs\.org|yarnpkg\.com)\/?$/;
@@ -38,12 +38,36 @@ const address = (t) => { const at = t.indexOf('//'); if (at < 0 || /[$%;|]/.test
  *  between the two, so a public address elsewhere in the line doesn't speak for it. One further on than any
  *  command puts it isn't looked for (26 Dec: a 200 KB line held a session for minutes). */
 const NEAR = 2000;
-const elsewhere = (line, re, isPublic) => [...line.matchAll(re)].some((m) => { const rest = line.slice(m.index, m.index + NEAR); return !isPublic(address(rest.split(' && ')[0]), rest.length < NEAR ? rest.slice(m[0].length) : ''); });
+const elsewhere = (line, re, isPublic, not) => [...line.matchAll(re)].some((m) => { if (not?.(m)) return false; const rest = line.slice(m.index, m.index + NEAR); return !isPublic(address(rest.split(' && ')[0]), rest.length < NEAR ? rest.slice(m[0].length) : ''); });
 /** Where container images are kept: no package manager installs from there. Only where the address is what the mention is set to, on a line with no package tool. */
 const IMAGES = /^["'\s=:]*(?:https?:\/\/)?(?:ghcr\.io|(?:[\w-]+\.)*docker\.(?:io|com)|quay\.io|(?:[\w-]+\.)?gcr\.io|[\w-]+-docker\.pkg\.dev|public\.ecr\.aws|[\w.-]+\.dkr\.ecr\.[\w-]+\.amazonaws\.com|[\w-]+\.azurecr\.io|registry\.gitlab\.com)(?::\d+)?(?:\/[\w./-]*)?["']?\s*(?:#.*)?$/i;
 const TOOL = /\b(?:npm|pnpm|yarn|bun|npx|pnpx|bunx|corepack|pip3?|pipx|uvx?|poetry|npmrc|yarnrc)\b|npm_|yarn_|bun_/i;
 const jsElsewhere = (line) => { let tool; return elsewhere(line, JS, (u, rest) => NPMJS.test(u ?? '') || (IMAGES.test(rest) && !(tool ??= TOOL.test(line)))); };
-const pyElsewhere = (line) => elsewhere(line, PY, (u) => indexSays(u) === 'public');
+/** `-i` is no index where the command it belongs to is plainly one of these (`ffmpeg -i "$x"`, `curl -i https://`) and nothing on the line has to do
+ *  with pip or uv. Everywhere else it counts, a variable or a name not known here too (26 Dec: a list of what makes it an index let 48 of 77 files
+ *  through). Far into a line, or past its 20th, it isn't looked into. */
+const OTHER_I = /(?:^|[;&|(]|\brun:)\s?(?:- |\$ )?(?:@|sudo )?(?:(?:ffmpeg|ffprobe|curl|scp|rsync|sed|perl)\s[^;&|()`]*|ssh\s[^;&|()`'"]*)$/i, PIPS = /pip(?!e)|(?<![a-z])uvx?(?![a-z])|poetry|(?<![a-z])pdm(?![a-z])|install/i;
+const pyElsewhere = (line) => { let pip, n = 0; return elsewhere(line, PY, (u) => indexSays(u) === 'public', (m) => /^\s?-i/.test(m[0]) && n++ < 20 && m.index < 300 && OTHER_I.test(line.slice(0, m.index + 1)) && !(pip ??= PIPS.test(line))); };
+/** Dependabot is told of a private registry in blocks of `type:` and `url:`; those of npm and Python packages count, and images don't. */
+const dependabot = (text) => {
+  const out = { js: false, py: false }, lines = text.split(/\r?\n/), from = lines.findIndex((l) => /^["']?registries["']?\s*:/.test(l)), blocks = [];
+  if (from < 0) return out;
+  if (/[{&*]/.test(lines[from])) return { js: true, py: true };
+  let deep = null;
+  for (const l of lines.slice(from + 1)) {
+    if (!l.trim() || /^\s*#/.test(l)) continue;
+    const n = l.search(/\S/);
+    if (!n) break;
+    deep ??= n;
+    if (n <= deep) blocks.push(l); else blocks[blocks.length - 1] += `\n${l}`;
+  }
+  for (const b of blocks) {
+    const url = /\burl["']?\s*:\s*["']?([^\s"',}]+)/.exec(b)?.[1];
+    if (/npm-registry/.test(b) && !NPMJS.test(url ?? '')) out.js = true;
+    if (/python-index/.test(b) && indexSays(url) !== 'public') out.py = true;
+  }
+  return out;
+};
 /** `registry: ${{ env.REGISTRY }}` in a step that only signs in to, tags or pushes an image: nothing installs from there. That one line, in a step
  *  of one of three actions by Docker and with no command of its own; every other line is read as it was. */
 const imageSteps = (text) => {
@@ -74,6 +98,7 @@ export function saysElsewhere(top, dirs) {
     try { kids = readdirSync(d, { withFileTypes: true }); } catch { /* said below */ }
     for (const k of kids) if (isSetupDir(k.name) && (k.isDirectory() || k.isSymbolicLink())) add(join(d, k.name), DEPTH, true);
     add(join(d, '.github'));
+    add(join(d, '.vscode'));
   }
   for (const d of flat) add(d);
   let folders = 0, files = 0, toolFolders = 0, toolFiles = 0;
@@ -91,6 +116,7 @@ export function saysElsewhere(top, dirs) {
       const n = k.name, p = join(d, n), named = every ? !NOT_TEXT.test(n) : SETUP.test(n) || (kept && COPIED.test(n)), wanted = named || !NOT_SETUP.test(n);
       let dir = k.isDirectory();
       if (k.isSymbolicLink() && (kept || wanted)) try { dir = statSync(p).isDirectory(); } catch { if (named) return all; continue; }
+      if (/[\\/]\.vscode$/.test(d) && (dir || n !== 'tasks.json')) continue;
       if (dir) {
         if (deep < 0 || n === 'node_modules' || n === '.git') continue;
         if (tool && (!deep || COPIES.test(p))) continue;
@@ -106,8 +132,9 @@ export function saysElsewhere(top, dirs) {
       const text = there(p) ? readPlain(p, /^readme/i.test(n) ? MANIFEST_MAX : CONFIG_MAX) : undefined;
       if (text === null) return all;
       if (text === undefined) continue;
-      // A command written over several lines is one command.
-      const lines = (/\.ya?ml$/i.test(n) && text.includes('docker/') ? imageSteps(text) : text).replace(/(?:\\|[ \t][`^])[ \t]*\r?\n/g, ' ').split(/\r?\n/).map((l) => l.replace(/\s+/g, ' '));
+      if (/^dependabot\.ya?ml$/i.test(n)) { const x = dependabot(text); out.js ||= x.js; out.py ||= x.py; }
+      // A command written over several lines is one command, and so is one of VS Code's tasks: a list of words.
+      const lines = (/\.ya?ml$/i.test(n) && text.includes('docker/') ? imageSteps(text) : n === 'tasks.json' ? text.replace(/"\s*,\s*"/g, ' ') : text).replace(/(?:\\|[ \t][`^])[ \t]*\r?\n/g, ' ').split(/\r?\n/).map((l) => l.replace(/\s+/g, ' '));
       if (n === 'Pipfile') { if (lines.some((l) => /^\s*url\b/.test(l) && indexSays(/https?:\/\/[^\s"',;]+/i.exec(l)?.[0]) !== 'public')) out.py = true; continue; }
       if (/^\.yarnrc$/i.test(n) && lines.some((l) => /^"?(?:@[\w.-]+:)?registry"? /.test(l) && !NPMJS.test(/https?:\/\/[^\s"']+/.exec(l)?.[0] ?? ''))) out.js = true;
       if (/bunfig/i.test(n) && lines.some((l) => /registry|scopes|https?:/i.test(l) && !/registry\.npmjs\.org/.test(l))) out.js = true;
