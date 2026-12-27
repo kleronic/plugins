@@ -109,7 +109,7 @@ export function inCatalog(d, version, top) {
 }
 
 /** The lines of one block at the top level of a YAML file: [[key, value]]. */
-function yamlBlock(text, name) {
+export function yamlBlock(text, name) {
   const out = [];
   let on = false;
   for (const line of text.split(/\r?\n/)) {

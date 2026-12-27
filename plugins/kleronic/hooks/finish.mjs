@@ -6,9 +6,9 @@
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
-import { checkAll, cmpVer, disjoint, exactVersion, getJson, isName, leftBy, noneYet, NPM, parseRange, plainPath, plainRange, plainSource, plainVersion, pool, resolveSpec, sameStep, sayText, sevName } from './advisories.mjs';
+import { checkAll, cmpVer, disjoint, exactVersion, getJson, isName, leftBy, noneYet, NPM, parseRange, parseVer, plainPath, plainRange, plainSource, plainVersion, pool, resolveSpec, sameStep, sayText, sevName } from './advisories.mjs';
 import { around, clearOld, dirKey, lists, nameKey, print, readFinish, toldKey, topOf, writeFinish } from './finish-state.mjs';
-import { asksIn, byHand, heldIn } from './deps.mjs';
+import { asksIn, byHand, heldIn, yamlBlock } from './deps.mjs';
 import { isCopy, jsUsed, pyUsed, sources } from './imports.mjs';
 import { addIn, appFolders, depSpec, elsewhere, fits, membersOf, notOurs, oneList, PLAIN_PATH, readState, sendableIn, topFlag, verdictCache, visibilityCache, workspaceOf } from './lib.mjs';
 import { findLockfile, otherLocks } from './lockfiles.mjs';
@@ -246,6 +246,7 @@ async function besideNpm({ found, pub, pick, docs, watched, deadline, top, vet }
     have.set(x.r.name, { v: x.r.version });
     if (x.r.fix.kind === 'fix') settle(x.r, x.r.kind === 'lesser' ? { version: x.r.fix.version, ...await whatMoves({ name: x.r.name, to: x.r.fix.version, have, asks, options: async () => [], safe: vet }) } : await goesWith({ name: x.r.name, fix: x.r.fix, have, asks, options, safe: vet }));
     x.r.with = new Map(near.map((s) => [s.name, s.d]));
+    x.r.has = have;
     // Every package the lists name fits, and npm still stops at one the lockfile holds for the old version (26 Dec, a real app: vite 6 beside
     // the svelte-inspector of the older plugin). Let past it once, npm replaces that one too, and a plain npm i then has nothing to object to.
     const own = findLockfile(at ? join(top, at) : top), all = x.r.fix.kind === 'fix' && !x.r.stuck ? npmLock(own)?.all : null;
@@ -594,6 +595,54 @@ export function worthSaying(found) {
   }).filter(Boolean);
   return once.filter((x) => { const k = JSON.stringify([!!x.py, x.r.kind, x.r.name, x.r.version, x.r.other, x.d?.at?.[0], x.d?.from, x.d?.catalog, x.r.kind === 'undeclared' && x.py?.dir, x.py?.from]); if (notWorth(x.r) || seen.has(k)) return false; seen.add(k); return true; }).sort(WORST);
 }
+/** A framework's new major version needs its code changed, and its own tool does that. Moved by hand to the versions named here, a new Angular 19
+ *  app and a new SvelteKit 2 app installed and no longer built; with the framework's own command both did, with nothing left to fix (27 Dec).
+ *  Each: whose packages it moves, and the command, or nothing where a plain install is enough. Tools are named in
+ *  full: `npx ng`, before an install, runs whatever the unrelated npm package called ng holds. `rs`: that folder's findings on its packages. */
+const majorOf = (v) => parseVer(v)?.major, DLX = { pnpm: 'pnpm dlx', bun: 'bunx' }, FRAMEWORKS = [
+  { name: "Angular's", key: '@angular/core', of: /^@angular(?:-devkit)?\//, with: ['typescript', 'zone.js', 'rxjs'], here: (dir, top) => there(join(dir, 'angular.json')) && ![dir, top].some((d) => there(join(d, 'nx.json'))), command(rs, has, tool) {
+    const from = majorOf(has('@angular/core')), to = Math.max(...rs.map((r) => majorOf(r.fix.version) ?? 0));
+    if (!(from >= 17) || to < from || !has('@angular/cli') || !rs.some((r) => r.moves?.length || r.stuck || !sameStep(r.version, r.fix.version))) return null;
+    const first = Math.min(from + 1, to), later = Array.from({ length: Math.max(0, to - first) }, (_, i) => first + 1 + i), ui = ['@angular/material', '@angular/cdk'].find(has);
+    return { run: `${DLX[tool] ?? 'npx'} @angular/cli@${first} update ${['@angular/core', '@angular/cli', ...(ui ? [ui] : [])].map((n) => `${n}@${first}`).join(' ')}`,
+      then: later.length ? `, commit, then the same with ${later.join(', then ')}: it goes up one major version at a time` : '', from, to, left: '. Then run this check again: a package built on Angular may have to follow' };
+  } },
+  { name: "SvelteKit's", key: '@sveltejs/kit', of: /^(?:@sveltejs\/.+|svelte|vite)$/, with: ['typescript', 'svelte-check'], here: () => true, command(rs, has, tool) {
+    const kit = rs.find((r) => r.name === '@sveltejs/kit');
+    if (!kit || majorOf(kit.version) !== 2 || majorOf(kit.fix.version) !== 3) return null;
+    return { run: `${DLX[tool] ?? 'npx'} sv@latest migrate sveltekit-3 --tasks all --confirm --install ${tool}`, then: '', from: 2, to: 3, left: '; what is left to do by hand it writes in MIGRATION_TASKS.md' };
+  } },
+];
+/** Every package an override of this folder names, at any depth, `a@1>b` and `**\/b` too, whatever version it sets, the listed one as well: the tool moves the
+ *  package, the override holds it, and the install stops or leaves the old one in, with the code already changed. */
+const overridden = (dir) => { const j = readJson(join(dir, 'package.json')), out = new Set(), walk = (o, n = 0) => { if (o && typeof o === 'object' && n < 6) for (const [k, v] of Object.entries(o)) { for (const x of k.split(/>|\*\*\//)) out.add(x.replace(/(?!^)@.*$/, '')); walk(v, n + 1); } };
+  for (const o of [j?.overrides, j?.resolutions, j?.pnpm?.overrides, Object.fromEntries(yamlBlock(readPlain(join(dir, 'pnpm-workspace.yaml'), CONFIG_MAX) ?? '', 'overrides'))]) walk(o); return out; };
+/** One of the framework's packages is another in its place here (`"vite": "npm:rolldown-vite@7"`): the tool would write over that choice. */
+const swapped = (dir, of) => { const j = readJson(join(dir, 'package.json')); return ['dependencies', 'devDependencies'].some((k) => Object.entries(j?.[k] && typeof j[k] === 'object' ? j[k] : {}).some(([n, v]) => of.test(n) && /^npm:/.test(String(v)))); };
+/** What a folder's list asks for, by the names installed: `"s5": "npm:svelte@5"` is svelte. */
+const realNames = (dir) => { const f = join(dir, 'package.json'), j = readJson(f); return [...depNames(f), ...['dependencies', 'devDependencies', 'optionalDependencies'].flatMap((k) => Object.values(j?.[k] && typeof j[k] === 'object' ? j[k] : {})).flatMap((v) => /^npm:((?:@[^/@]+\/)?[^@]+)/.exec(String(v))?.[1] ?? [])]; };
+/** Those commands, by folder: [{ of, say }], only where they were seen to work (a second reader's trial, 27 Dec). In every other place the words are
+ *  those of any other fix: where another folder lists the framework's packages too (the tool moves one folder, and the other's copies broke the
+ *  build), where something it moves is held by an override, a catalog or a patch (it stopped halfway), and in an Nx project (it refuses to run). */
+function frameworkMoves(now, toolAt, isHeld, top, { folders, ws }) {
+  // Every folder of the workspace, the ones above and beside this check's own too: they install together.
+  const by = new Map(), out = new Map(), mine = [{ at: '', dir: top }, ...(folders ?? [])], root = ws?.root ?? top;
+  const names = new Map([...mine.map((x) => x.dir), root, ...(ws?.members ?? []).map((m) => m.dir)].map((d) => [real(d), d]).map(([k, d]) => [k, realNames(d)]));
+  for (const { r, d, py } of now) if (!py && r.has && r.with && r.fix?.kind === 'fix') { const k = d?.at?.[0] ?? ''; by.set(k, [...(by.get(k) ?? []), r]); }
+  for (const [at, all] of by) for (const f of FRAMEWORKS) {
+    const rs = all.filter((r) => f.of.test(r.name)), tool = toolAt(at)[0], dir = mine.find((x) => x.at === at)?.dir;
+    if (!rs.length || !dir || (at && !PLAIN_PATH.test(at)) || !f.here(dir, top) || [...names].some(([k, all]) => k !== real(dir) && all.some((n) => f.of.test(n))) || swapped(dir, f.of)) continue;
+    const c = f.command(rs, (n) => rs[0].has.get(n)?.v, tool), set = [...new Set([root, top, dir])].flatMap((d) => [...overridden(d)]);
+    if (!c || set.some((n) => f.of.test(n) || f.with.includes(n)) || [...rs[0].with.keys()].some((n) => (f.of.test(n) || f.with.includes(n)) && isHeld(n, rs[0], at))) continue;
+    const up = c.to > c.from, first = [dir, top, root].some((d) => there(join(d, 'node_modules', f.key))) ? 'run' : 'install what is there first, then run';
+    out.set(at, [...(out.get(at) ?? []), { of: f.of, name: f.name, said: false, say: `${first} ${at ? `cd ${at} && ` : ''}${c.run}${c.then}${majors(c.from, c.to)}; it moves ${f.name} packages together${up ? ' and makes the code changes they need' : ''}, and stops if there is work you haven't committed${c.left ?? ''}` }]);
+  }
+  return out;
+}
+/** What going from one major version to another is called: how many there are to check. One numbered by its year has no count worth saying. */
+const majors = (a, b) => (b > a ? ` (${b - a > 1 && a > 0 && a < 1900 ? `${b - a} major versions up: check what changed in each` : 'a new major version: check what changed'})` : '');
+/** Next.js 15 made params, cookies and headers promises: an app on 14 that reads them doesn't build after the install, and does after this (27 Dec). */
+const nextCode = (r, d, tool) => (r.name === 'next' && [13, 14].includes(majorOf(r.version)) && majorOf(r.fix.version) === 15 ? `; commit, then run ${DLX[tool] ?? 'npx'} @next/codemod@15 next-async-request-api .${d?.at?.[0] ? ` in ${place(d.at[0])}` : ''}, which changes the code that reads params, cookies and headers` : '');
 /** Each finding in words: [what is wrong, what to do about it]. `person`: read by the person, not by their agent. */
 export function inWords(now, { js, files, at, top }, { person = false } = {}) {
   // The tool of the folder itself: one inside may have a lockfile of its own, of another tool than the top's.
@@ -608,20 +657,21 @@ export function inWords(now, { js, files, at, top }, { person = false } = {}) {
   // A constraints file that doesn't let the new version in: with the list alone changed, pip refuses.
   const capped = (p, v) => { const f = [...new Set((p.caps ?? []).filter((c) => !allows(c.spec, v)).map((c) => (c.path && plainPath(at(c.path))) || 'the constraints file'))]; return f.length ? `, and change it in ${f.slice(0, 3).join(' and ')} too` : ''; };
   const pyFile = (p) => [p.from, ...(p.also ?? [])].slice(0, 4).map((f) => (f && plainPath(at(f))) || 'the requirements file').join(' and ');
-  const lists = files.filter(isPyList).length > 1;
+  const lists = files.filter(isPyList).length > 1, frames = frameworkMoves(now, toolAt, (n, r, at) => byHand({ ...r.with.get(n), at: at ? [at] : undefined, name: n }, 'the new version', top, js.held), top, js);
   return now.map(({ r, d, py: p }) => {
     const whereIn = `${d?.as ? ` (listed as ${show(d.as, 100)})` : ''}${d?.at?.length ? ` in ${d.at.slice(0, 3).map(place).join(' and ')}${d.at.length > 3 ? ` and ${d.at.length - 3} more folders` : ''}` : ''}${p?.from && lists && (r.kind === 'missing' || r.kind === 'malware' || (r.kind === 'cve' && r.fix?.kind !== 'fix')) ? ` in ${pyFile(p)}` : ''}`, pair = `${show(r.name, 100)} ${plainVersion(r.version)}`.trim();
     const use = r.fix?.kind === 'fix' ? (p ? `in ${pyFile(p)} ${pyLine(p, r.fix.version)}${p.locked ? ', then lock again' : ''}${p.set ? ' (tool.uv.override-dependencies sets its version: change it there)' : ''}${capped(p, r.fix.version)}` : r.moves?.length || r.holds ? together(r, d) : run(r.name, r.fix.version, d)) : '';
-    const jump = ({ older: ' (an older version: nothing newer is safe)', major: ' (a new major version: check what changed)' }[r.fix?.tier] ?? (r.fix?.tier === 'same' && r.kind === 'cve' && !sameStep(r.version, r.fix.version) ? ' (before 1.0 that may break things: check what changed)' : '')) + (r.fix?.deprecated ? `; ${leftBy(r.fix)}` : '');
+    const jump = ({ older: ' (an older version: nothing newer is safe)', major: majors(majorOf(r.version) ?? 0, majorOf(r.fix?.version) ?? 1) || ' (a new major version: check what changed)' }[r.fix?.tier] ?? (r.fix?.tier === 'same' && r.kind === 'cve' && !sameStep(r.version, r.fix.version) ? ' (before 1.0 that may break things: check what changed)' : '')) + (r.fix?.deprecated ? `; ${leftBy(r.fix)}` : '');
     // What goes with it: named with a version, or said to be needed, never left out.
     const others = r.beside?.slice(0, 2).join(' and '), extra = p ? (r.moves ?? []).map((m) => `${r.with?.get(m.name) ? pyLine(r.with.get(m.name), m.version) : `write ${m.name}==${m.version}`}${jumpOf(m.from, m.version)}`) : (r.moves ?? []).filter((m) => jumpOf(m.from, m.version)).map((m) => `${m.name} ${m.version} is a new major version too`);
     const rest = (r.python ? `; it needs Python ${r.python} or newer` : '') + (r.stuck && r.beside.at(-1)?.includes(' needs Python ') ? `; ${show(r.beside.at(-1), 200)}, so that has to go up first` : r.stuck ? `; ${others}, so other packages have to move too, and which wasn't worked out here` : r.moves?.length ? `; ${others}, so ${p ? `also ${extra.join(' and ')}` : `they move together${extra.length ? ` (${extra.join(', ')})` : ''}`}` : r.unsure ? `; ${r.blank ? show(r.blank, 200) : 'it may need other packages moved too'}` : '');
+    const frame = !p && r.fix?.kind === 'fix' && frames.get(d?.at?.[0] ?? '')?.find((f) => f.of.test(r.name)), own = frame && (frame.said ? `the command above for ${frame.name} packages clears this too` : ((frame.said = true), frame.say));
     if (r.kind === 'malware') return [`${pair}${whereIn} is flagged as malware (${r.id})`, 'remove it'];
     if (r.kind === 'missing') return [`${r.name}${whereIn} doesn't exist on ${p ? 'PyPI' : 'npm'}, so installing fails`, r.suggestion ? (person ? `use ${r.suggestion}, if that is what was meant` : `did you mean ${r.suggestion}?`) : p && WITH_PYTHON.has(r.name) ? 'remove it: it comes with Python itself' : 'remove it or use the real name'];
     if (r.kind === 'noversion' && !p) return [`${r.name}${whereIn} has no ${plainRange(r.version) ? `version ${plainRange(r.version)}` : 'version that fits what is asked for'} on npm, so installing fails`, `use one that exists${plainVersion(r.newest) ? ` (the newest is ${plainVersion(r.newest)})` : ''}`];
     if (r.kind === 'noversion') return [`${r.name} has no ${plainVersion(r.version) ? `version ${plainVersion(r.version)}` : 'version that fits what is asked for'} on PyPI, so installing fails`, `in ${pyFile(p)} use one that exists`];
-    if (r.kind === 'cve') return [`${pair}${whereIn} has a ${person ? `known security hole, rated ${sevName(r.sev)}` : `${sevName(r.sev)} advisory`} (${r.id})`, `${use ? `${use}${jump}` : r.fix.kind === 'none' ? `${noneYet(r.fix)}${person ? '' : ' (tell the builder)'}` : "the safe version couldn't be looked up, so pick a newer one"}${rest}`];
-    if (r.kind === 'lesser') return [`${pair}${whereIn} has a ${person ? 'known security hole, rated below High' : 'lesser advisory'} (${r.id})`, use];
+    if (r.kind === 'cve') return [`${pair}${whereIn} has a ${person ? `known security hole, rated ${sevName(r.sev)}` : `${sevName(r.sev)} advisory`} (${r.id})`, own || `${use ? `${use}${jump}` : r.fix.kind === 'none' ? `${noneYet(r.fix)}${person ? '' : ' (tell the builder)'}` : "the safe version couldn't be looked up, so pick a newer one"}${rest}${!p && use ? nextCode(r, d, toolAt(d?.at?.[0])[0]) : ''}`];
+    if (r.kind === 'lesser') return [`${pair}${whereIn} has a ${person ? 'known security hole, rated below High' : 'lesser advisory'} (${r.id})`, own || use];
     if (r.kind === 'stale') {
       const names = r.names.filter(isName).map((n) => show(n, 60)), n = r.names.length, more = n - Math.min(names.length, 3);
       return [`${r.name}${whereIn} is behind package.json${names.length ? ` for ${names.slice(0, 3).join(', ')}${more ? ` and ${more} more` : ''}` : ''}, so npm ci stops`, `run npm install${d?.at?.[0] ? ` in ${place(d.at[0])}` : ''} and keep the ${r.name} it writes`];
